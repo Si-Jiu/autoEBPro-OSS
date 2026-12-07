@@ -1,0 +1,541 @@
+"""Pure-HTTP async client for Wiseman Portal, LMS, and SCORM 1.2 endpoints."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Any
+from urllib.parse import quote, urlencode, urlparse
+
+import httpx
+
+from .config import settings
+from .errors import ErrorCode, WisemanError
+from .models import LessonItem, LevelInfo, ProgrammeInfo, UserInfo
+from .parsers import (
+    is_legacy_login_page,
+    is_session_timeout_page,
+    parse_lessons,
+    parse_levels,
+)
+from .scorm import build_cmi_payload, extract_scorm_token
+
+PORTAL_BASE = "https://portal.wiseman.com.hk"
+PORTAL_API = f"{PORTAL_BASE}/api"
+LEGACY_LOGIN_URL = "https://2021-lms1.wiseman.com.hk/lms/user/login.do"
+DEFAULT_LMS_BASE = "https://lms1.wiseman.com.hk"
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+@dataclass
+class LoginResult:
+    user: UserInfo
+    programmes: list[ProgrammeInfo]
+    active_programme_id: str | None
+    levels: list[LevelInfo]
+    active_level_id: str | None
+    lessons: list[LessonItem]
+
+
+@dataclass
+class SubmitResult:
+    score: int
+    lesson_status: str
+    http_status: int
+
+
+class WisemanClient:
+    """Isolated per-session HTTP client maintaining its own CookieJar."""
+
+    def __init__(
+        self,
+        timeout: float = settings.upstream_timeout,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._http = http_client or httpx.AsyncClient(
+            cookies=httpx.Cookies(),
+            follow_redirects=True,
+            timeout=httpx.Timeout(timeout),
+            headers=DEFAULT_HEADERS,
+        )
+        self.portal_base: str = PORTAL_BASE
+        self.lms_base_url: str = DEFAULT_LMS_BASE
+        self.is_legacy: bool = False
+        self.active_level_id: str | None = None
+        self._level_activated: bool = False
+
+    @property
+    def portal_api(self) -> str:
+        return f"{self.portal_base}/api"
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        try:
+            resp = await self._http.request(method, url, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Upstream request timed out: {exc}",
+                http_status=504,
+                retryable=True,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Upstream network error: {exc}",
+                http_status=502,
+                retryable=True,
+            ) from exc
+        return resp
+
+    def _check_upstream_status(
+        self, resp: httpx.Response, *, on_login: bool = False
+    ) -> None:
+        if resp.status_code == 429:
+            raise WisemanError(
+                ErrorCode.RATE_LIMITED,
+                "Too many requests to Wiseman; please retry later",
+                http_status=429,
+                retryable=True,
+            )
+        if resp.status_code == 401:
+            if on_login:
+                raise WisemanError(
+                    ErrorCode.INVALID_CREDENTIALS,
+                    "Invalid username or password",
+                    http_status=401,
+                    retryable=False,
+                )
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman session expired",
+                http_status=401,
+                retryable=False,
+            )
+        if resp.status_code >= 500:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Wiseman server returned HTTP {resp.status_code}",
+                http_status=502,
+                retryable=True,
+            )
+
+    def _ensure_lms_alive(self, resp: httpx.Response) -> None:
+        url_str = str(resp.url)
+        text = resp.text
+        if is_session_timeout_page(url_str, text) or is_legacy_login_page(url_str, text):
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman LMS session expired; please log in again",
+                http_status=401,
+                retryable=False,
+            )
+
+    async def login(self, username: str, password: str) -> LoginResult:
+        clean_user = username.strip()
+        if not clean_user or not password:
+            raise WisemanError(
+                ErrorCode.VALIDATION_ERROR,
+                "Username and password are required",
+                http_status=400,
+            )
+
+        if clean_user.lower().startswith("hkcnp"):
+            return await self._login_legacy(clean_user, password)
+
+        portal_headers = {
+            "Origin": PORTAL_BASE,
+            "Referer": f"{PORTAL_BASE}/",
+            "Content-Type": "application/json",
+        }
+        resp = await self._request(
+            "POST",
+            f"{PORTAL_API}/user/auth/login",
+            json={"username": clean_user, "password": password},
+            headers=portal_headers,
+        )
+        self._check_upstream_status(resp, on_login=True)
+
+        if resp.status_code >= 400:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Portal login failed with HTTP {resp.status_code}",
+                http_status=502,
+                retryable=False,
+            )
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+
+        if isinstance(body, dict) and body.get("returnUrl") and body.get("otp"):
+            parsed_ret = urlparse(str(body["returnUrl"]))
+            ret_origin = f"{parsed_ret.scheme}://{parsed_ret.netloc}"
+            self.portal_base = ret_origin
+            otp_resp = await self._request(
+                "POST",
+                f"{self.portal_api}/user/auth/otp/login",
+                json={"otp": body["otp"]},
+                headers={"Origin": self.portal_base, "Referer": str(body["returnUrl"])},
+            )
+            self._check_upstream_status(otp_resp, on_login=True)
+
+        me_resp = await self._request(
+            "GET",
+            f"{self.portal_api}/user/auth/me",
+            headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/home"},
+        )
+        self._check_upstream_status(me_resp)
+        me_data = me_resp.json()
+        user = UserInfo(
+            id=str(me_data.get("id") or ""),
+            username=str(me_data.get("username") or clean_user),
+            name=str(me_data.get("name") or me_data.get("nameZh") or clean_user),
+            role=str(me_data.get("role") or "student"),
+        )
+
+        prog_resp = await self._request(
+            "GET",
+            f"{self.portal_api}/user/programmes",
+            headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/learn"},
+        )
+        self._check_upstream_status(prog_resp)
+        raw_programmes = prog_resp.json()
+        programmes = [
+            ProgrammeInfo(
+                id=str(p.get("id") or ""),
+                name=str(p.get("name") or ""),
+                short_name=str(p.get("shortName") or ""),
+                slug=str(p.get("slug") or ""),
+                launch_url=p.get("launchUrl"),
+                source=str(p.get("source") or "portal"),
+                school_name=str(p.get("schoolName") or ""),
+            )
+            for p in (raw_programmes if isinstance(raw_programmes, list) else [])
+        ]
+
+        target_prog = next(
+            (p for p in programmes if p.slug.lower() == "eb" and p.launch_url),
+            next((p for p in programmes if p.launch_url), None),
+        )
+        if target_prog is None or not target_prog.launch_url:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "No launchable learning programme found on this account",
+                http_status=400,
+            )
+
+        await self.launch_programme(target_prog, user.id)
+        levels, active_level_id = await self.fetch_levels()
+        lessons = await self.fetch_lessons(level_id=active_level_id)
+
+        return LoginResult(
+            user=user,
+            programmes=programmes,
+            active_programme_id=target_prog.id,
+            levels=levels,
+            active_level_id=active_level_id,
+            lessons=lessons,
+        )
+
+    async def _login_legacy(self, username: str, password: str) -> LoginResult:
+        self.is_legacy = True
+        resp = await self._request(
+            "POST",
+            LEGACY_LOGIN_URL,
+            data={"username": username, "password": password},
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self._check_upstream_status(resp, on_login=True)
+        url_str = str(resp.url)
+        if is_legacy_login_page(url_str, resp.text) or is_session_timeout_page(
+            url_str, resp.text
+        ):
+            raise WisemanError(
+                ErrorCode.INVALID_CREDENTIALS,
+                "Invalid username or password",
+                http_status=401,
+            )
+
+        parsed = urlparse(url_str)
+        self.lms_base_url = f"{parsed.scheme}://{parsed.netloc}"
+        self._level_activated = False
+        levels, active_level_id = await self.fetch_levels()
+        lessons = await self.fetch_lessons(level_id=active_level_id)
+
+        user = UserInfo(id="", username=username, name=username, role="student")
+        prog = ProgrammeInfo(
+            id="legacy-eb",
+            name="English Builder (Legacy)",
+            short_name="EB",
+            slug="eb",
+            launch_url=f"{self.lms_base_url}/lms/user/secure/course/eb/select_level/",
+            source="legacy",
+        )
+        return LoginResult(
+            user=user,
+            programmes=[prog],
+            active_programme_id=prog.id,
+            levels=levels,
+            active_level_id=active_level_id,
+            lessons=lessons,
+        )
+
+    async def launch_programme(
+        self, programme: ProgrammeInfo, user_id: str
+    ) -> None:
+        if not programme.launch_url:
+            raise WisemanError(
+                ErrorCode.VALIDATION_ERROR,
+                "Selected programme does not have a launch URL",
+                http_status=400,
+            )
+        if programme.source == "legacy":
+            parsed = urlparse(programme.launch_url)
+            self.lms_base_url = f"{parsed.scheme}://{parsed.netloc}"
+            self._level_activated = False
+            return
+
+        otp_resp = await self._request(
+            "POST",
+            f"{self.portal_api}/user/auth/otp/launch",
+            json={},
+            headers={
+                "Origin": self.portal_base,
+                "Referer": f"{self.portal_base}/learn",
+                "Content-Type": "application/json",
+            },
+        )
+        self._check_upstream_status(otp_resp)
+        otp_data = otp_resp.json()
+        otp = str(otp_data.get("otp") or "")
+        if not otp:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "Portal did not return an OTP token for LMS launch",
+                http_status=502,
+                retryable=True,
+            )
+
+        params: dict[str, str] = {"otp": otp, "source": programme.source or "portal"}
+        if user_id:
+            params["userId"] = user_id
+
+        sep = "&" if "?" in programme.launch_url else "?"
+        launch_target = f"{programme.launch_url}{sep}{urlencode(params)}"
+        lms_resp = await self._request("GET", launch_target)
+        self._check_upstream_status(lms_resp)
+        self._ensure_lms_alive(lms_resp)
+
+        parsed = urlparse(str(lms_resp.url))
+        if parsed.scheme and parsed.netloc:
+            self.lms_base_url = f"{parsed.scheme}://{parsed.netloc}"
+        self._level_activated = False
+
+    async def fetch_levels(self) -> tuple[list[LevelInfo], str | None]:
+        resp = await self._request(
+            "GET",
+            f"{self.lms_base_url}/lms/user/secure/course/eb/select_level/",
+        )
+        self._check_upstream_status(resp)
+        self._ensure_lms_alive(resp)
+        levels, active_level_id = parse_levels(resp.text)
+        self.active_level_id = active_level_id
+        self._level_activated = False
+        return levels, active_level_id
+
+    async def select_level(self, level_id: str) -> None:
+        resp = await self._request(
+            "GET",
+            f"{self.lms_base_url}/lms/user/secure/course/eb/select_level/selectDashboard.do",
+            params={"id": level_id},
+        )
+        self._check_upstream_status(resp)
+        self._ensure_lms_alive(resp)
+        self.active_level_id = level_id
+        self._level_activated = True
+
+    async def fetch_lessons(self, level_id: str | None = None) -> list[LessonItem]:
+        target_level = level_id or self.active_level_id
+        if target_level and (
+            not self._level_activated or target_level != self.active_level_id
+        ):
+            await self.select_level(target_level)
+
+        resp = await self._request(
+            "GET",
+            f"{self.lms_base_url}/lms/user/secure/course/eb/select_lesson/goLessonListWithLevelId.do",
+            params={"month": "all"},
+        )
+        self._check_upstream_status(resp)
+        self._ensure_lms_alive(resp)
+        effective_level = target_level or ""
+        return parse_lessons(resp.text, effective_level)
+
+    async def submit_lesson_score(
+        self,
+        lesson_id: str,
+        level_id: str,
+        score: int,
+        lesson_status: str,
+        from_param: str = "lesson",
+    ) -> SubmitResult:
+        target_level = level_id or self.active_level_id
+        if target_level and (
+            not self._level_activated or target_level != self.active_level_id
+        ):
+            await self.select_level(target_level)
+
+        select_resp = await self._request(
+            "GET",
+            f"{self.lms_base_url}/lms/user/secure/course/eb/select_lesson/selectLesson.do",
+            params={"id": lesson_id, "from": from_param or "lesson"},
+        )
+        self._check_upstream_status(select_resp)
+        self._ensure_lms_alive(select_resp)
+
+        scorm_base, scorm_token = extract_scorm_token(str(select_resp.url))
+        enc_token = quote(scorm_token, safe="")
+        form_headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": str(select_resp.url),
+        }
+
+        ping_resp = await self._request(
+            "POST",
+            f"{scorm_base}ping.do",
+            content=f"token={enc_token}",
+            headers=form_headers,
+        )
+        self._check_upstream_status(ping_resp)
+        ping_text = ping_resp.text.strip()
+        if ping_text == "error.duplicate_login":
+            raise WisemanError(
+                ErrorCode.DUPLICATE_LOGIN,
+                "Account logged in from another location (duplicate login)",
+                http_status=409,
+                retryable=False,
+            )
+        if ping_text == "error.not_login":
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "LMS session expired during SCORM ping",
+                http_status=401,
+                retryable=False,
+            )
+        if ping_text == "error.system_maintenance":
+            raise WisemanError(
+                ErrorCode.SYSTEM_MAINTENANCE,
+                "Wiseman platform is under system maintenance",
+                http_status=503,
+                retryable=False,
+            )
+
+        init_resp = await self._request(
+            "POST",
+            f"{scorm_base}init.fdo",
+            content=f"token={enc_token}",
+            headers=form_headers,
+        )
+        self._check_upstream_status(init_resp)
+        self._ensure_lms_alive(init_resp)
+
+        try:
+            init_cmi = init_resp.json()
+        except ValueError as exc:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "SCORM init.fdo returned non-JSON response",
+                http_status=502,
+                retryable=True,
+            ) from exc
+
+        if not isinstance(init_cmi, dict) or init_cmi.get("wiseman_init") in (
+            None,
+            "undefined",
+        ):
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "SCORM initialization failed (missing wiseman_init)",
+                http_status=502,
+                retryable=True,
+            )
+
+        cmi_payload = build_cmi_payload(
+            init_cmi=init_cmi,
+            score=score,
+            lesson_status=lesson_status,
+        )
+        serialized_data = quote(
+            json.dumps(cmi_payload, ensure_ascii=False, separators=(",", ":")),
+            safe="",
+        )
+        commit_resp = await self._request(
+            "POST",
+            f"{scorm_base}commit.do",
+            content=f"token={enc_token}&data={serialized_data}",
+            headers=form_headers,
+        )
+        self._check_upstream_status(commit_resp)
+        self._ensure_lms_alive(commit_resp)
+
+        commit_text = commit_resp.text.strip()
+        if commit_text == "error.duplicate_login":
+            raise WisemanError(
+                ErrorCode.DUPLICATE_LOGIN,
+                "Account logged in from another location during commit",
+                http_status=409,
+                retryable=False,
+            )
+        if commit_text == "error.not_login":
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "LMS session expired during SCORM commit",
+                http_status=401,
+                retryable=False,
+            )
+        if commit_text == "error.system_maintenance":
+            raise WisemanError(
+                ErrorCode.SYSTEM_MAINTENANCE,
+                "Wiseman platform is under system maintenance",
+                http_status=503,
+                retryable=False,
+            )
+        if commit_resp.status_code != 200:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"SCORM commit.do returned HTTP {commit_resp.status_code}",
+                http_status=502,
+                retryable=True,
+            )
+
+        return SubmitResult(
+            score=score,
+            lesson_status=lesson_status,
+            http_status=commit_resp.status_code,
+        )
+
+    async def logout(self) -> None:
+        try:
+            await self._http.get(f"{self.lms_base_url}/lms/user/logout.do")
+        except Exception:
+            pass
+        if not self.is_legacy:
+            try:
+                await self._http.post(
+                    f"{self.portal_api}/user/auth/logout",
+                    json={},
+                    headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/home"},
+                )
+            except Exception:
+                pass

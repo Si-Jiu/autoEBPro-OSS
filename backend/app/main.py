@@ -1,0 +1,266 @@
+"""FastAPI application entrypoint, routes, SSE stream, and SPA static serving."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Callable
+
+from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import settings
+from .errors import ErrorCode, WisemanError
+from .models import (
+    LessonsResponse,
+    LoginRequest,
+    LoginResponse,
+    SessionStatusResponse,
+    TaskCreateRequest,
+    TaskSummaryResponse,
+)
+from .session_store import SessionContext, SessionManager
+from .task_manager import ScoringTask
+from .wiseman_client import WisemanClient
+
+
+def default_client_factory() -> WisemanClient:
+    return WisemanClient(timeout=settings.upstream_timeout)
+
+
+def create_app(
+    *,
+    session_manager: SessionManager | None = None,
+    client_factory: Callable[[], WisemanClient] = default_client_factory,
+    static_dir: Path | None = None,
+) -> FastAPI:
+    manager = session_manager or SessionManager()
+    resolved_static = static_dir if static_dir is not None else settings.static_dir
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        manager.start_cleanup_loop()
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+
+    app = FastAPI(
+        title="Wiseman Auto Score API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.state.session_manager = manager
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(WisemanError)
+    async def wiseman_error_handler(_: Request, exc: WisemanError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code.value, "message": exc.message}},
+        )
+
+    def require_session(
+        x_session_token: str | None = Header(default=None, alias="X-Session-Token"),
+        token: str | None = Query(default=None),
+    ) -> SessionContext:
+        return manager.get_session(x_session_token or token)
+
+    @app.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/api/auth/login", response_model=LoginResponse)
+    async def login(payload: LoginRequest) -> LoginResponse:
+        client = client_factory()
+        try:
+            result = await client.login(payload.username, payload.password)
+        except Exception:
+            await client.aclose()
+            raise
+
+        ctx = manager.create_session(
+            client=client,
+            user=result.user,
+            programmes=result.programmes,
+            active_programme_id=result.active_programme_id,
+            levels=result.levels,
+            active_level_id=result.active_level_id,
+        )
+        return LoginResponse(
+            session_token=ctx.token,
+            expires_in=ctx.remaining_seconds(),
+            user=ctx.user,
+            programmes=ctx.programmes,
+            active_programme_id=ctx.active_programme_id,
+            levels=ctx.levels,
+            active_level_id=ctx.active_level_id,
+            lessons=result.lessons,
+        )
+
+    @app.post("/api/auth/logout")
+    async def logout(
+        x_session_token: str | None = Header(default=None, alias="X-Session-Token"),
+    ) -> dict[str, bool]:
+        if x_session_token:
+            await manager.destroy_session(x_session_token, call_upstream_logout=True)
+        return {"ok": True}
+
+    @app.get("/api/session/status", response_model=SessionStatusResponse)
+    async def session_status(
+        ctx: SessionContext = Depends(require_session),
+    ) -> SessionStatusResponse:
+        return SessionStatusResponse(
+            authenticated=True,
+            expires_in=ctx.remaining_seconds(),
+            user=ctx.user,
+            programmes=ctx.programmes,
+            active_programme_id=ctx.active_programme_id,
+            levels=ctx.levels,
+            active_level_id=ctx.active_level_id,
+            active_task_id=ctx.active_task_id,
+        )
+
+    @app.get("/api/courses/lessons", response_model=LessonsResponse)
+    async def get_lessons(
+        level_id: str | None = Query(default=None),
+        programme_id: str | None = Query(default=None),
+        ctx: SessionContext = Depends(require_session),
+    ) -> LessonsResponse:
+        async with ctx.lock:
+            if programme_id and programme_id != ctx.active_programme_id:
+                prog = next((p for p in ctx.programmes if p.id == programme_id), None)
+                if prog is None:
+                    raise WisemanError(
+                        ErrorCode.NOT_FOUND,
+                        "Requested programme was not found in this session",
+                        http_status=404,
+                    )
+                await ctx.client.launch_programme(prog, ctx.user.id)
+                ctx.active_programme_id = prog.id
+                levels, active_level_id = await ctx.client.fetch_levels()
+                ctx.levels = levels
+                ctx.active_level_id = active_level_id
+
+            if level_id and level_id != ctx.active_level_id:
+                await ctx.client.select_level(level_id)
+                ctx.active_level_id = level_id
+                for lvl in ctx.levels:
+                    lvl.active = lvl.id == level_id
+
+            lessons = await ctx.client.fetch_lessons(level_id=ctx.active_level_id)
+
+        return LessonsResponse(
+            levels=ctx.levels,
+            active_level_id=ctx.active_level_id,
+            lessons=lessons,
+        )
+
+    @app.post("/api/tasks", response_model=TaskSummaryResponse)
+    async def create_task(
+        payload: TaskCreateRequest,
+        ctx: SessionContext = Depends(require_session),
+    ) -> TaskSummaryResponse:
+        if ctx.active_task_id is not None:
+            existing = ctx.tasks.get(ctx.active_task_id)
+            if existing and existing.status in ("queued", "running"):
+                raise WisemanError(
+                    ErrorCode.TASK_CONFLICT,
+                    "A scoring task is already running for this session",
+                    http_status=409,
+                )
+
+        task = ScoringTask(ctx, payload.lessons, payload.config)
+        ctx.tasks[task.task_id] = task
+        ctx.active_task_id = task.task_id
+        task.start()
+        return task.summary()
+
+    @app.get("/api/tasks/{task_id}", response_model=TaskSummaryResponse)
+    async def get_task(
+        task_id: str,
+        ctx: SessionContext = Depends(require_session),
+    ) -> TaskSummaryResponse:
+        task = ctx.tasks.get(task_id)
+        if task is None:
+            raise WisemanError(
+                ErrorCode.NOT_FOUND,
+                "Task not found",
+                http_status=404,
+            )
+        return task.summary()
+
+    @app.post("/api/tasks/{task_id}/cancel", response_model=TaskSummaryResponse)
+    async def cancel_task(
+        task_id: str,
+        ctx: SessionContext = Depends(require_session),
+    ) -> TaskSummaryResponse:
+        task = ctx.tasks.get(task_id)
+        if task is None:
+            raise WisemanError(
+                ErrorCode.NOT_FOUND,
+                "Task not found",
+                http_status=404,
+            )
+        task.request_cancel()
+        return task.summary()
+
+    @app.get("/api/tasks/{task_id}/events")
+    async def stream_task_events(
+        task_id: str,
+        ctx: SessionContext = Depends(require_session),
+    ) -> StreamingResponse:
+        task = ctx.tasks.get(task_id)
+        if task is None:
+            raise WisemanError(
+                ErrorCode.NOT_FOUND,
+                "Task not found",
+                http_status=404,
+            )
+        return StreamingResponse(
+            task.subscribe(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    if resolved_static.is_dir():
+        assets_dir = resolved_static / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        index_file = resolved_static / "index.html"
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa_fallback(full_path: str):
+            if full_path.startswith("api/") or full_path == "api":
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": {"code": "NOT_FOUND", "message": "API route not found"}},
+                )
+            candidate = (resolved_static / full_path).resolve()
+            if (
+                full_path
+                and candidate.is_file()
+                and resolved_static.resolve() in candidate.parents
+            ):
+                return FileResponse(candidate)
+            if index_file.is_file():
+                return FileResponse(index_file)
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+    return app
+
+
+app = create_app()

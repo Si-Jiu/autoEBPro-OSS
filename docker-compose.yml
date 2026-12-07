@@ -1,0 +1,26 @@
+services:
+  wiseman-auto-score:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wiseman-auto-score
+    ports:
+      - "${PORT:-8000}:${PORT:-8000}"
+    environment:
+      PORT: "${PORT:-8000}"
+      SESSION_TTL_SECONDS: "${SESSION_TTL_SECONDS:-1800}"
+      SESSION_CLEANUP_INTERVAL: "${SESSION_CLEANUP_INTERVAL:-60}"
+      UPSTREAM_TIMEOUT: "${UPSTREAM_TIMEOUT:-30.0}"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"8000\")}/api/health')",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
