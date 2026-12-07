@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { setTheme } from "mdui/functions/setTheme.js";
 import {
   ApiError,
   cancelScoringTask,
@@ -61,7 +62,7 @@ export function App() {
   });
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
+    setTheme(dark ? "dark" : "light");
     localStorage.setItem(THEME_KEY, dark ? "dark" : "light");
   }, [dark]);
 
@@ -463,7 +464,7 @@ export function App() {
 
   if (restoring) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-500 text-sm">
+      <div className="md3-surface-page flex items-center justify-center text-sm">
         正在恢复会话...
       </div>
     );
@@ -482,7 +483,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
+    <div className="md3-surface-page">
       <HeaderBar
         user={user}
         programmes={programmes}
@@ -501,11 +502,9 @@ export function App() {
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-4">
         {bannerError && (
-          <div
-            role="alert"
-            className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-sm text-rose-700 dark:text-rose-300"
-          >
-            {bannerError}
+          <div role="alert" className="md3-alert-error">
+            <mdui-icon-error-outline style={{ fontSize: "1.125rem", flexShrink: 0 }} />
+            <span>{bannerError}</span>
           </div>
         )}
 

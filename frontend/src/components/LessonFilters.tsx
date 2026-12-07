@@ -1,4 +1,4 @@
-import { CheckSquare, Info, Search, Square } from "lucide-react";
+import { MduiTabs, MduiTextField } from "./MduiControls";
 
 export interface LessonFilterState {
   section: string;
@@ -43,146 +43,144 @@ export function LessonFilters({
   const sections = Object.keys(sectionCounts);
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {sections.map((sec) => {
-            const active = filters.section === sec;
-            return (
-              <button
-                key={sec}
-                type="button"
-                onClick={() => onChange({ ...filters, section: sec })}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                  active
-                    ? "bg-indigo-600 text-white"
-                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
-                }`}
-              >
+    <mdui-card variant="outlined" className="w-full p-4 space-y-3.5 block">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <MduiTabs
+            value={filters.section}
+            variant="secondary"
+            onChangeValue={(sec) => onChange({ ...filters, section: sec })}
+          >
+            {sections.map((sec) => (
+              <mdui-tab key={sec} value={sec}>
                 {SECTION_LABELS[sec] || sec} ({sectionCounts[sec]})
-              </button>
-            );
-          })}
+              </mdui-tab>
+            ))}
+          </MduiTabs>
         </div>
 
-        <div className="relative flex-1 min-w-[200px] max-w-xs">
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
+        <div className="w-full sm:w-64">
+          <MduiTextField
             value={filters.query}
-            onChange={(e) => onChange({ ...filters, query: e.target.value })}
-            placeholder="搜索主题 / 模块 / 单元名称..."
-            className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
+            placeholder="搜索主题 / 模块 / 单元..."
+            variant="outlined"
+            clearable
+            className="w-full block md3-select-compact"
+            onInputValue={(q) => onChange({ ...filters, query: q })}
+          >
+            <mdui-icon-search slot="icon" />
+          </MduiTextField>
         </div>
       </div>
 
       {filters.section !== "main" && (
-        <div className="flex items-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-          <Info className="w-4 h-4 shrink-0" />
+        <div className="md3-banner-info">
+          <mdui-icon-info style={{ fontSize: "1rem", flexShrink: 0 }} />
           <span>
             该分区为 Extended Speaking / Writing 拓展任务，可能并非标准客观题自动计分单元，请按需勾选。
           </span>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={filters.onlyIncomplete}
-              onChange={(e) => onChange({ ...filters, onlyIncomplete: e.target.checked })}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <span>仅看未完成 / New</span>
-          </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <mdui-chip
+          variant="filter"
+          selected={filters.onlyIncomplete || undefined}
+          onClick={() => onChange({ ...filters, onlyIncomplete: !filters.onlyIncomplete })}
+        >
+          仅看未完成 / New
+        </mdui-chip>
 
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={filters.lowScoreEnabled}
-              onChange={(e) => onChange({ ...filters, lowScoreEnabled: e.target.checked })}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <span>分数低于</span>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={filters.lowScoreBelow}
-              onChange={(e) =>
-                onChange({
-                  ...filters,
-                  lowScoreBelow: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                })
-              }
-              className="w-14 px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center"
-            />
-          </label>
+        <mdui-chip
+          variant="filter"
+          selected={filters.lowScoreEnabled || undefined}
+          onClick={() => onChange({ ...filters, lowScoreEnabled: !filters.lowScoreEnabled })}
+        >
+          分数低于 {filters.lowScoreBelow}
+        </mdui-chip>
 
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={filters.teachersPick}
-              onChange={(e) => onChange({ ...filters, teachersPick: e.target.checked })}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <span>Teacher’s Pick</span>
-          </label>
+        {filters.lowScoreEnabled && (
+          <MduiTextField
+            type="number"
+            min={0}
+            max={100}
+            value={String(filters.lowScoreBelow)}
+            variant="outlined"
+            label="阈值"
+            className="md3-compact-number md3-select-compact"
+            onInputValue={(v) =>
+              onChange({
+                ...filters,
+                lowScoreBelow: Math.max(0, Math.min(100, Number(v) || 0)),
+              })
+            }
+          />
+        )}
 
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={filters.studentsPick}
-              onChange={(e) => onChange({ ...filters, studentsPick: e.target.checked })}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <span>Student’s Pick</span>
-          </label>
+        <mdui-chip
+          variant="filter"
+          selected={filters.teachersPick || undefined}
+          onClick={() => onChange({ ...filters, teachersPick: !filters.teachersPick })}
+        >
+          Teacher’s Pick
+        </mdui-chip>
 
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={filters.hideLocked}
-              onChange={(e) => onChange({ ...filters, hideLocked: e.target.checked })}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-            />
-            <span>隐藏已锁定</span>
-          </label>
-        </div>
+        <mdui-chip
+          variant="filter"
+          selected={filters.studentsPick || undefined}
+          onClick={() => onChange({ ...filters, studentsPick: !filters.studentsPick })}
+        >
+          Student’s Pick
+        </mdui-chip>
+
+        <mdui-chip
+          variant="filter"
+          selected={filters.hideLocked || undefined}
+          onClick={() => onChange({ ...filters, hideLocked: !filters.hideLocked })}
+        >
+          隐藏已锁定
+        </mdui-chip>
+      </div>
+
+      <mdui-divider className="block" />
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span
+          className="text-xs"
+          style={{ color: "rgb(var(--mdui-color-on-surface-variant))" }}
+        >
+          当前可勾选 {filteredSelectableCount} 项，已勾选 {selectedCount} 项
+        </span>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={disabled || filteredSelectableCount === 0}
+          <mdui-button
+            variant="tonal"
+            disabled={disabled || filteredSelectableCount === 0 || undefined}
             onClick={onSelectAllFiltered}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <CheckSquare className="w-3.5 h-3.5 text-indigo-500" />
+            <mdui-icon-done-all slot="icon" />
             全选当前筛选 ({filteredSelectableCount})
-          </button>
+          </mdui-button>
 
-          <button
-            type="button"
-            disabled={disabled}
+          <mdui-button
+            variant="outlined"
+            disabled={disabled || undefined}
             onClick={onSelectAllIncomplete}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
+            <mdui-icon-checklist slot="icon" />
             勾选未完成
-          </button>
+          </mdui-button>
 
-          <button
-            type="button"
-            disabled={disabled || selectedCount === 0}
+          <mdui-button
+            variant="text"
+            disabled={disabled || selectedCount === 0 || undefined}
             onClick={onClearSelection}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Square className="w-3.5 h-3.5 text-slate-400" />
+            <mdui-icon-check-box-outline-blank slot="icon" />
             清空 ({selectedCount})
-          </button>
+          </mdui-button>
         </div>
       </div>
-    </div>
+    </mdui-card>
   );
 }

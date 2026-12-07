@@ -1,5 +1,4 @@
 import { useEffect, useRef } from "react";
-import { Terminal } from "lucide-react";
 import type { TaskEvent, TaskSummaryResponse } from "../types";
 
 interface ExecutionConsoleProps {
@@ -7,20 +6,20 @@ interface ExecutionConsoleProps {
   events: TaskEvent[];
 }
 
-function eventColor(type: string): string {
+function eventStyle(type: string): { color?: string; fontWeight?: number } {
   switch (type) {
     case "item_succeeded":
     case "task_finished":
-      return "text-emerald-400";
+      return { color: "#6ee7b7", fontWeight: 600 };
     case "item_failed":
     case "task_failed":
-      return "text-rose-400";
+      return { color: "#fda4af", fontWeight: 600 };
     case "item_retry":
     case "item_waiting":
     case "task_cancelled":
-      return "text-amber-300";
+      return { color: "#fcd34d" };
     default:
-      return "text-slate-300";
+      return {};
   }
 }
 
@@ -36,50 +35,69 @@ export function ExecutionConsole({ task, events }: ExecutionConsoleProps) {
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
 
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3">
-      <div className="flex items-center justify-between">
+    <mdui-card variant="outlined" className="w-full p-4 sm:p-5 space-y-3 block">
+      <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Terminal className="w-4 h-4 text-indigo-500" />
-          <h2 className="font-bold text-sm tracking-tight">实时执行进度与日志</h2>
+          <mdui-icon-terminal
+            style={{
+              fontSize: "1.125rem",
+              color: "rgb(var(--mdui-color-primary))",
+            }}
+          />
+          <h2 className="font-semibold text-sm tracking-tight m-0">
+            实时执行进度与日志
+          </h2>
         </div>
         {task && (
-          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+          <span
+            className="text-xs font-mono"
+            style={{ color: "rgb(var(--mdui-color-on-surface-variant))" }}
+          >
             {completed}/{total} ({pct}%)
           </span>
         )}
       </div>
 
       {task && (
-        <div className="space-y-2">
-          <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-            <div
-              className={`h-full transition-all duration-300 ${
-                task.status === "failed"
-                  ? "bg-rose-500"
-                  : task.status === "cancelled"
-                    ? "bg-amber-500"
-                    : "bg-indigo-600"
-              }`}
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <div className="flex items-center gap-4 text-[11px] text-slate-500 dark:text-slate-400">
-            <span>成功: <strong className="text-emerald-600 dark:text-emerald-400">{task.succeeded}</strong></span>
-            <span>失败: <strong className="text-rose-600 dark:text-rose-400">{task.failed}</strong></span>
-            <span>跳过: <strong>{task.skipped}</strong></span>
+        <div className="space-y-2.5">
+          <mdui-linear-progress
+            max={100}
+            value={pct}
+            style={
+              task.status === "failed"
+                ? ({
+                    "--mdui-color-primary": "var(--mdui-color-error)",
+                  } as Record<string, string>)
+                : undefined
+            }
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="md3-pill md3-pill-primary">
+              成功 {task.succeeded}
+            </span>
+            <span className="md3-pill md3-pill-error">
+              失败 {task.failed}
+            </span>
+            <span className="md3-pill md3-pill-muted">
+              跳过 {task.skipped}
+            </span>
           </div>
         </div>
       )}
 
-      <div className="rounded-xl bg-slate-950 text-slate-200 p-3 h-64 overflow-y-auto font-mono text-[11px] leading-relaxed space-y-1">
+      <div className="md3-log-box">
         {events.length === 0 ? (
-          <div className="text-slate-500">勾选左侧课程单元并点击「开始批量提交」，实时日志将在此显示...</div>
+          <div style={{ opacity: 0.65 }}>
+            勾选左侧课程单元并点击「开始批量提交」，实时日志将在此显示...
+          </div>
         ) : (
           events.map((ev) => {
             const time = new Date(ev.timestamp).toLocaleTimeString();
             return (
-              <div key={ev.seq} className={eventColor(ev.type)}>
-                <span className="text-slate-500 mr-2">[{time}]</span>
+              <div key={ev.seq} style={eventStyle(ev.type)}>
+                <span style={{ opacity: 0.6, marginRight: "0.5rem" }}>
+                  [{time}]
+                </span>
                 <span>{ev.message}</span>
               </div>
             );
@@ -87,6 +105,6 @@ export function ExecutionConsole({ task, events }: ExecutionConsoleProps) {
         )}
         <div ref={endRef} />
       </div>
-    </div>
+    </mdui-card>
   );
 }

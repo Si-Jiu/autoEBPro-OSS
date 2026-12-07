@@ -1,5 +1,5 @@
-import { Play, Square } from "lucide-react";
 import type { TaskConfig } from "../types";
+import { MduiSegmentedGroup, MduiSelect, MduiTextField } from "./MduiControls";
 
 interface ScoreConfigPanelProps {
   config: TaskConfig;
@@ -19,203 +19,190 @@ export function ScoreConfigPanel({
   onCancel,
 }: ScoreConfigPanelProps) {
   return (
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-5">
-      <div className="flex items-center justify-between">
-        <h2 className="font-bold text-sm tracking-tight">提交参数配置</h2>
-        <span className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
-          已选 {selectedCount} 项
-        </span>
+    <mdui-card variant="elevated" className="w-full p-4 sm:p-5 space-y-4 block">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <mdui-icon-tune
+            style={{
+              fontSize: "1.125rem",
+              color: "rgb(var(--mdui-color-primary))",
+            }}
+          />
+          <h2 className="font-semibold text-sm tracking-tight m-0">
+            提交参数配置
+          </h2>
+        </div>
+        <span className="md3-pill md3-pill-primary">已选 {selectedCount} 项</span>
       </div>
 
       {/* Target Score */}
-      <div className="space-y-2">
-        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+      <div className="space-y-2.5">
+        <span
+          className="block text-xs font-medium"
+          style={{ color: "rgb(var(--mdui-color-on-surface-variant))" }}
+        >
           目标分数 (0 - 100)
-        </label>
-        <div className="grid grid-cols-2 gap-2 text-xs">
-          <button
-            type="button"
-            disabled={running}
-            onClick={() => onChange({ ...config, score_mode: "fixed" })}
-            className={`py-1.5 rounded-lg border font-medium cursor-pointer transition-colors ${
-              config.score_mode === "fixed"
-                ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                : "border-slate-200 dark:border-slate-700"
-            }`}
-          >
-            固定分数
-          </button>
-          <button
-            type="button"
-            disabled={running}
-            onClick={() => onChange({ ...config, score_mode: "random" })}
-            className={`py-1.5 rounded-lg border font-medium cursor-pointer transition-colors ${
-              config.score_mode === "random"
-                ? "border-indigo-500 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
-                : "border-slate-200 dark:border-slate-700"
-            }`}
-          >
-            随机区间
-          </button>
-        </div>
+        </span>
+        <MduiSegmentedGroup
+          value={config.score_mode}
+          fullWidth
+          disabled={running}
+          onChangeValue={(mode) =>
+            onChange({ ...config, score_mode: mode as "fixed" | "random" })
+          }
+        >
+          <mdui-segmented-button value="fixed">固定分数</mdui-segmented-button>
+          <mdui-segmented-button value="random">随机区间</mdui-segmented-button>
+        </MduiSegmentedGroup>
+
         {config.score_mode === "fixed" ? (
-          <input
+          <MduiTextField
             type="number"
+            label="分数"
             min={0}
             max={100}
             disabled={running}
-            value={config.score_fixed}
-            onChange={(e) =>
+            value={String(config.score_fixed)}
+            className="w-full block"
+            onInputValue={(v) =>
               onChange({
                 ...config,
-                score_fixed: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                score_fixed: Math.max(0, Math.min(100, Number(v) || 0)),
               })
             }
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
           />
         ) : (
-          <div className="grid grid-cols-2 gap-2">
-            <input
+          <div className="grid grid-cols-2 gap-2.5">
+            <MduiTextField
               type="number"
+              label="最低分"
               min={0}
               max={100}
               disabled={running}
-              value={config.score_min}
-              onChange={(e) =>
+              value={String(config.score_min)}
+              className="w-full block"
+              onInputValue={(v) =>
                 onChange({
                   ...config,
-                  score_min: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                  score_min: Math.max(0, Math.min(100, Number(v) || 0)),
                 })
               }
-              placeholder="最小"
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
             />
-            <input
+            <MduiTextField
               type="number"
+              label="最高分"
               min={0}
               max={100}
               disabled={running}
-              value={config.score_max}
-              onChange={(e) =>
+              value={String(config.score_max)}
+              className="w-full block"
+              onInputValue={(v) =>
                 onChange({
                   ...config,
-                  score_max: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                  score_max: Math.max(0, Math.min(100, Number(v) || 0)),
                 })
               }
-              placeholder="最大"
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
             />
           </div>
         )}
       </div>
 
       {/* Lesson Status */}
-      <div className="space-y-2">
-        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-          完成状态 (cmi.core.lesson_status)
-        </label>
-        <select
-          disabled={running}
-          value={config.lesson_status}
-          onChange={(e) =>
-            onChange({
-              ...config,
-              lesson_status: e.target.value as "completed" | "incomplete",
-            })
-          }
-          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-        >
-          <option value="completed">completed (已完成)</option>
-          <option value="incomplete">incomplete (进行中)</option>
-        </select>
-      </div>
+      <MduiSelect
+        label="完成状态 (cmi.core.lesson_status)"
+        value={config.lesson_status}
+        variant="outlined"
+        disabled={running}
+        className="w-full block"
+        onChangeValue={(val) =>
+          onChange({
+            ...config,
+            lesson_status: (val === "incomplete" ? "incomplete" : "completed"),
+          })
+        }
+      >
+        <mdui-menu-item value="completed">completed (已完成)</mdui-menu-item>
+        <mdui-menu-item value="incomplete">incomplete (进行中)</mdui-menu-item>
+      </MduiSelect>
 
       {/* Delay & Retry */}
       <div className="grid grid-cols-3 gap-2">
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-            最小间隔(s)
-          </label>
-          <input
-            type="number"
-            min={0}
-            max={3600}
-            step={0.5}
-            disabled={running}
-            value={config.delay_min_sec}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                delay_min_sec: Math.max(0, Number(e.target.value) || 0),
-              })
-            }
-            className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-            最大间隔(s)
-          </label>
-          <input
-            type="number"
-            min={0}
-            max={3600}
-            step={0.5}
-            disabled={running}
-            value={config.delay_max_sec}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                delay_max_sec: Math.max(0, Number(e.target.value) || 0),
-              })
-            }
-            className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-            重试次数
-          </label>
-          <input
-            type="number"
-            min={0}
-            max={5}
-            disabled={running}
-            value={config.max_retries}
-            onChange={(e) =>
-              onChange({
-                ...config,
-                max_retries: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
-              })
-            }
-            className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
-          />
-        </div>
+        <MduiTextField
+          type="number"
+          label="最小间隔(s)"
+          min={0}
+          max={3600}
+          step={0.5}
+          disabled={running}
+          value={String(config.delay_min_sec)}
+          className="w-full block"
+          onInputValue={(v) =>
+            onChange({
+              ...config,
+              delay_min_sec: Math.max(0, Number(v) || 0),
+            })
+          }
+        />
+        <MduiTextField
+          type="number"
+          label="最大间隔(s)"
+          min={0}
+          max={3600}
+          step={0.5}
+          disabled={running}
+          value={String(config.delay_max_sec)}
+          className="w-full block"
+          onInputValue={(v) =>
+            onChange({
+              ...config,
+              delay_max_sec: Math.max(0, Number(v) || 0),
+            })
+          }
+        />
+        <MduiTextField
+          type="number"
+          label="重试次数"
+          min={0}
+          max={5}
+          disabled={running}
+          value={String(config.max_retries)}
+          className="w-full block"
+          onInputValue={(v) =>
+            onChange({
+              ...config,
+              max_retries: Math.max(0, Math.min(5, Number(v) || 0)),
+            })
+          }
+        />
       </div>
 
       {/* Action Buttons */}
-      <div className="pt-1 flex gap-2">
+      <div className="pt-1">
         {!running ? (
-          <button
-            type="button"
-            disabled={selectedCount === 0}
+          <mdui-button
+            variant="filled"
+            full-width
+            disabled={selectedCount === 0 || undefined}
             onClick={onStart}
-            className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
-            <Play className="w-4 h-4" />
+            <mdui-icon-play-arrow slot="icon" />
             开始批量提交 ({selectedCount})
-          </button>
+          </mdui-button>
         ) : (
-          <button
-            type="button"
+          <mdui-button
+            variant="filled"
+            full-width
             onClick={onCancel}
-            className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            style={{
+              "--mdui-color-primary": "var(--mdui-color-error)",
+              "--mdui-color-on-primary": "var(--mdui-color-on-error)",
+            } as Record<string, string>}
           >
-            <Square className="w-4 h-4" />
+            <mdui-icon-stop slot="icon" />
             停止任务
-          </button>
+          </mdui-button>
         )}
       </div>
-    </div>
+    </mdui-card>
   );
 }
