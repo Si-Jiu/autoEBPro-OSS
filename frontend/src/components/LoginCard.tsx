@@ -82,7 +82,7 @@ export function LoginCard({
           <MduiTextField
             id="wiseman-username"
             label="Wiseman 账号"
-            placeholder="例如 s2240003@school.edu.hk 或 hkcnp..."
+            placeholder="例如 s22xxxxx@school.edu.hk..."
             value={username}
             type="text"
             variant="outlined"
