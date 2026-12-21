@@ -1,8 +1,11 @@
 """Tests for WisemanClient level activation before lesson list fetching."""
 
+import json
+
 import httpx
 import pytest
 
+from app.errors import ErrorCode, WisemanError
 from app.wiseman_client import WisemanClient
 
 LEVELS_HTML = """
@@ -42,8 +45,21 @@ async def test_login_activates_default_level_before_fetching_lessons() -> None:
         seen_urls.append(f"{request.method} {request.url.path}?{request.url.query.decode()}")
 
         if url.endswith("/api/user/auth/login"):
-            return httpx.Response(200, json={"ok": True})
+            payload = json.loads(request.content)
+            assert payload["username"] == "stu"
+            assert payload["password"] == "pw"
+            assert payload["turnstileToken"] == "ts-token"
+            return httpx.Response(
+                200,
+                json={
+                    "accessToken": "at-1",
+                    "refreshToken": "rt-1",
+                    "user": {"id": "u1", "username": "stu", "name": "Student"},
+                    "sessionTimeout": 10800,
+                },
+            )
         if url.endswith("/api/user/auth/me"):
+            assert request.headers.get("authorization") == "Bearer at-1"
             return httpx.Response(
                 200, json={"id": "u1", "username": "stu", "name": "Student", "role": "student"}
             )
@@ -83,7 +99,7 @@ async def test_login_activates_default_level_before_fetching_lessons() -> None:
     )
     client = WisemanClient(http_client=async_http)
     try:
-        res = await client.login("stu", "pw")
+        res = await client.login("stu", "pw", "ts-token")
     finally:
         await client.aclose()
 
@@ -93,3 +109,175 @@ async def test_login_activates_default_level_before_fetching_lessons() -> None:
     select_idx = next(i for i, u in enumerate(seen_urls) if "selectDashboard.do" in u)
     list_idx = next(i for i, u in enumerate(seen_urls) if "goLessonListWithLevelId.do" in u)
     assert select_idx < list_idx
+
+
+@pytest.mark.asyncio
+async def test_login_without_turnstile_token_uses_browser_login(monkeypatch) -> None:
+    import app.wiseman_client as wc_module
+
+    browser_calls: list[tuple[str, str]] = []
+
+    async def fake_browser_login(username: str, password: str):
+        browser_calls.append((username, password))
+        return {
+            "accessToken": "browser-at",
+            "refreshToken": "browser-rt",
+            "user": {"id": "u1", "username": username, "name": "Student"},
+            "sessionTimeout": 10800,
+        }
+
+    monkeypatch.setattr(wc_module, "browser_portal_login", fake_browser_login)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/api/user/auth/me"):
+            assert request.headers.get("authorization") == "Bearer browser-at"
+            return httpx.Response(
+                200,
+                json={"id": "u1", "username": "stu", "name": "Student", "role": "student"},
+            )
+        if url.endswith("/api/user/programmes"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "p1",
+                        "name": "EB Reading",
+                        "shortName": "EB",
+                        "slug": "eb",
+                        "launchUrl": "https://lms1.wiseman.com.hk/lms/user/otpLogin.do",
+                        "source": "portal",
+                    }
+                ],
+            )
+        if url.endswith("/api/user/auth/otp/launch"):
+            return httpx.Response(200, json={"otp": "otp123"})
+        if "/lms/user/otpLogin.do" in url:
+            return httpx.Response(200, text="<html>Select Level</html>")
+        if url.endswith("/lms/user/secure/course/eb/select_level/"):
+            return httpx.Response(200, text=LEVELS_HTML)
+        if "/lms/user/secure/course/eb/select_level/selectDashboard.do" in url:
+            return httpx.Response(200, text="<html>Dashboard</html>")
+        if "/lms/user/secure/course/eb/select_lesson/goLessonListWithLevelId.do" in url:
+            return httpx.Response(200, text=LESSONS_HTML)
+        raise AssertionError(f"Unexpected request: {url}")
+
+    async_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=httpx.Cookies(),
+        follow_redirects=True,
+    )
+    client = WisemanClient(http_client=async_http)
+    try:
+        res = await client.login("stu", "pw")
+    finally:
+        await client.aclose()
+
+    assert browser_calls == [("stu", "pw")]
+    assert res.user.id == "u1"
+    assert client._access_token == "browser-at"
+    assert client._refresh_token == "browser-rt"
+
+
+@pytest.mark.asyncio
+async def test_login_maps_turnstile_failure_error_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/api/user/auth/login"):
+            return httpx.Response(
+                400,
+                json={
+                    "message": "Could not verify you are human. Please try again.",
+                    "errorCode": "AUTH_TURNSTILE_FAILED",
+                },
+            )
+        raise AssertionError(f"Unexpected request: {url}")
+
+    async_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=httpx.Cookies(),
+        follow_redirects=True,
+    )
+    client = WisemanClient(http_client=async_http)
+    try:
+        with pytest.raises(WisemanError) as exc_info:
+            await client.login("stu", "pw", "bad-token")
+    finally:
+        await client.aclose()
+
+    assert exc_info.value.code == ErrorCode.TURNSTILE_FAILED
+    assert exc_info.value.http_status == 400
+
+
+@pytest.mark.asyncio
+async def test_login_refreshes_expired_access_token_on_401() -> None:
+    me_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal me_calls
+        url = str(request.url)
+        if url.endswith("/api/user/auth/login"):
+            return httpx.Response(
+                200,
+                json={
+                    "accessToken": "at-1",
+                    "refreshToken": "rt-1",
+                    "user": {"id": "u1"},
+                    "sessionTimeout": 10800,
+                },
+            )
+        if url.endswith("/api/user/auth/refresh"):
+            payload = json.loads(request.content)
+            assert payload == {"refreshToken": "rt-1"}
+            return httpx.Response(200, json={"accessToken": "at-2", "refreshToken": "rt-2"})
+        if url.endswith("/api/user/auth/me"):
+            me_calls += 1
+            if me_calls == 1:
+                assert request.headers.get("authorization") == "Bearer at-1"
+                return httpx.Response(401, json={"message": "Unauthorized"})
+            assert request.headers.get("authorization") == "Bearer at-2"
+            return httpx.Response(
+                200, json={"id": "u1", "username": "stu", "name": "Student", "role": "student"}
+            )
+        if url.endswith("/api/user/programmes"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "p1",
+                        "name": "EB Reading",
+                        "shortName": "EB",
+                        "slug": "eb",
+                        "launchUrl": "https://lms1.wiseman.com.hk/lms/user/otpLogin.do",
+                        "source": "portal",
+                    }
+                ],
+            )
+        if url.endswith("/api/user/auth/otp/launch"):
+            assert request.headers.get("authorization") == "Bearer at-2"
+            return httpx.Response(200, json={"otp": "otp123"})
+        if "/lms/user/otpLogin.do" in url:
+            return httpx.Response(200, text="<html>Select Level</html>")
+        if url.endswith("/lms/user/secure/course/eb/select_level/"):
+            return httpx.Response(200, text=LEVELS_HTML)
+        if "/lms/user/secure/course/eb/select_level/selectDashboard.do" in url:
+            return httpx.Response(200, text="<html>Dashboard</html>")
+        if "/lms/user/secure/course/eb/select_lesson/goLessonListWithLevelId.do" in url:
+            return httpx.Response(200, text=LESSONS_HTML)
+        raise AssertionError(f"Unexpected request: {url}")
+
+    async_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=httpx.Cookies(),
+        follow_redirects=True,
+    )
+    client = WisemanClient(http_client=async_http)
+    try:
+        res = await client.login("stu", "pw", "ts-token")
+    finally:
+        await client.aclose()
+
+    assert me_calls == 2
+    assert res.user.id == "u1"
+    assert client._access_token == "at-2"
+    assert client._refresh_token == "rt-2"

@@ -66,7 +66,7 @@ export function LoginCard({
               className="text-xs mt-0.5 m-0"
               style={{ color: "rgb(var(--mdui-color-on-surface-variant))" }}
             >
-              纯 HTTP SCORM 1.2 自动化课程控制台
+              SCORM 1.2 自动化课程控制台
             </p>
           </div>
         </div>
@@ -111,6 +111,16 @@ export function LoginCard({
             <mdui-icon-lock slot="icon" />
           </MduiTextField>
 
+          <div className="md3-banner-info">
+            <mdui-icon-info
+              style={{ fontSize: "1.05rem", flexShrink: 0, marginTop: "0.1rem" }}
+            />
+            <span>
+              点击登录后，页面会弹出后端托管的远程浏览器画面（VNC）并自动填入账号密码。
+              请在画面中勾选「Verify you are human」完成人机验证，验证通过后系统会自动完成登录。
+            </span>
+          </div>
+
           <div className="pt-1">
             <mdui-button
               type="submit"
@@ -120,7 +130,7 @@ export function LoginCard({
               disabled={loading || undefined}
             >
               <mdui-icon-login slot="icon" />
-              {loading ? "正在登录并拉取课程..." : "登录并加载课程"}
+              {loading ? "请在远程浏览器画面中完成人机验证..." : "登录并加载课程"}
             </mdui-button>
           </div>
         </form>

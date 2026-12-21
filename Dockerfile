@@ -17,6 +17,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        chromium \
+        xvfb \
+        x11vnc \
+        fonts-liberation \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+
 COPY backend/app ./app
 COPY --from=frontend-builder /frontend/dist ./static
 

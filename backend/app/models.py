@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=256)
     password: str = Field(..., min_length=1, max_length=256)
+    turnstile_token: str | None = Field(default=None, max_length=4096)
 
 
 class UserInfo(BaseModel):
@@ -51,6 +52,13 @@ class LessonItem(BaseModel):
     expiry_date: str = ""
     from_param: str = "lesson"
     selectable: bool = False
+
+
+class BrowserStartResponse(BaseModel):
+    mode: Literal["legacy", "vnc"]
+    session_id: str | None = None
+    ws_path: str | None = None
+    expires_in: int | None = None
 
 
 class LoginResponse(BaseModel):

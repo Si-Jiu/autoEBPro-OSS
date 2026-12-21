@@ -1,4 +1,5 @@
 import type {
+  BrowserStartResponse,
   LessonsResponse,
   LoginResponse,
   SessionStatusResponse,
@@ -21,6 +22,8 @@ export class ApiError extends Error {
 
 const ERROR_MESSAGES: Record<string, string> = {
   INVALID_CREDENTIALS: "账号或密码错误，请核对后重试",
+  TURNSTILE_FAILED: "人机验证未通过或已过期，请重新登录并在浏览器窗口中完成验证",
+  BROWSER_LOGIN_ERROR: "登录浏览器窗口启动失败或等待超时，请重试",
   RATE_LIMITED: "登录或请求过于频繁，请稍后再试",
   DUPLICATE_LOGIN: "账号已在其他设备登录，当前会话已失效",
   SESSION_EXPIRED: "登录会话已过期或失效，请重新登录",
@@ -33,6 +36,9 @@ const ERROR_MESSAGES: Record<string, string> = {
 
 export function formatApiError(err: unknown): string {
   if (err instanceof ApiError) {
+    if (err.code === "VALIDATION_ERROR" && err.message) {
+      return err.message;
+    }
     return ERROR_MESSAGES[err.code] ?? err.message;
   }
   if (err instanceof Error) {
@@ -86,6 +92,33 @@ export function loginWiseman(username: string, password: string): Promise<LoginR
     method: "POST",
     body: JSON.stringify({ username, password }),
   });
+}
+
+export function startBrowserLogin(
+  username: string,
+  password: string
+): Promise<BrowserStartResponse> {
+  return requestJson<BrowserStartResponse>("/api/auth/browser/start", {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export function completeBrowserLogin(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<LoginResponse> {
+  return requestJson<LoginResponse>(
+    `/api/auth/browser/${encodeURIComponent(sessionId)}/complete`,
+    { method: "POST", signal }
+  );
+}
+
+export function cancelBrowserLogin(sessionId: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(
+    `/api/auth/browser/${encodeURIComponent(sessionId)}/cancel`,
+    { method: "POST" }
+  );
 }
 
 export function logoutWiseman(sessionToken: string): Promise<{ ok: boolean }> {

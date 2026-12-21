@@ -172,3 +172,31 @@
 mdui-text-field.md3-compact-number {
   width: 5.5rem;
 }
+
+.vnc-frame {
+  position: relative;
+  width: 100%;
+  border-radius: var(--mdui-shape-corner-medium);
+  overflow: hidden;
+  background-color: #000;
+}
+
+.vnc-viewport {
+  width: 100%;
+  aspect-ratio: 1280 / 900;
+  max-height: 70vh;
+  background-color: #000;
+}
+
+.vnc-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  color: #fff;
+  font-size: 0.875rem;
+  text-align: center;
+  background-color: rgba(0, 0, 0, 0.72);
+}

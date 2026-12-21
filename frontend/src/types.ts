@@ -39,6 +39,15 @@ export interface LessonItem {
   selectable: boolean;
 }
 
+export type BrowserStartResponse =
+  | { mode: "legacy" }
+  | {
+      mode: "vnc";
+      session_id: string;
+      ws_path: string;
+      expires_in: number;
+    };
+
 export interface LoginResponse {
   session_token: string;
   expires_in: number;

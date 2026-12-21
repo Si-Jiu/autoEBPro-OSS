@@ -9,6 +9,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
+from .browser_login import browser_portal_login
 from .config import settings
 from .errors import ErrorCode, WisemanError
 from .models import LessonItem, LevelInfo, ProgrammeInfo, UserInfo
@@ -70,6 +71,9 @@ class WisemanClient:
         self.is_legacy: bool = False
         self.active_level_id: str | None = None
         self._level_activated: bool = False
+        self._access_token: str | None = None
+        self._refresh_token: str | None = None
+        self._session_timeout: int | None = None
 
     @property
     def portal_api(self) -> str:
@@ -78,9 +82,9 @@ class WisemanClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         try:
-            resp = await self._http.request(method, url, **kwargs)
+            return await self._http.request(method, url, **kwargs)
         except httpx.TimeoutException as exc:
             raise WisemanError(
                 ErrorCode.UPSTREAM_ERROR,
@@ -95,7 +99,101 @@ class WisemanClient:
                 http_status=502,
                 retryable=True,
             ) from exc
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        is_portal_url = url.startswith(self.portal_api)
+        is_public_auth_url = url.endswith(
+            ("/user/auth/login", "/user/auth/refresh", "/user/auth/turnstile", "/user/auth/otp/login")
+        )
+        if is_portal_url and not is_public_auth_url:
+            headers = dict(kwargs.get("headers") or {})
+            if self._access_token and "Authorization" not in headers:
+                headers["Authorization"] = f"Bearer {self._access_token}"
+            kwargs["headers"] = headers
+
+        resp = await self._send(method, url, **kwargs)
+
+        if (
+            resp.status_code == 401
+            and is_portal_url
+            and not is_public_auth_url
+            and self._refresh_token
+        ):
+            await self._refresh_access_token()
+            headers = dict(kwargs.get("headers") or {})
+            headers["Authorization"] = f"Bearer {self._access_token}"
+            kwargs["headers"] = headers
+            resp = await self._send(method, url, **kwargs)
+
         return resp
+
+    async def _refresh_access_token(self) -> None:
+        if not self._refresh_token:
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman session expired; please log in again",
+                http_status=401,
+                retryable=False,
+            )
+        refresh_resp = await self._send(
+            "POST",
+            f"{self.portal_api}/user/auth/refresh",
+            json={"refreshToken": self._refresh_token},
+            headers={
+                "Origin": self.portal_base,
+                "Referer": f"{self.portal_base}/",
+                "Content-Type": "application/json",
+            },
+        )
+        if refresh_resp.status_code == 401:
+            self._access_token = None
+            self._refresh_token = None
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman session expired; please log in again",
+                http_status=401,
+                retryable=False,
+            )
+        if refresh_resp.status_code >= 400:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Portal token refresh failed with HTTP {refresh_resp.status_code}",
+                http_status=502,
+                retryable=True,
+            )
+        try:
+            data = refresh_resp.json()
+        except ValueError as exc:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "Portal token refresh returned non-JSON response",
+                http_status=502,
+                retryable=True,
+            ) from exc
+        self._store_tokens(data)
+
+    def _store_tokens(self, data: Any) -> None:
+        if not isinstance(data, dict):
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "Portal auth response missing tokens",
+                http_status=502,
+                retryable=True,
+            )
+        access_token = data.get("accessToken")
+        refresh_token = data.get("refreshToken")
+        if not access_token or not refresh_token:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                "Portal auth response missing accessToken or refreshToken",
+                http_status=502,
+                retryable=True,
+            )
+        self._access_token = str(access_token)
+        self._refresh_token = str(refresh_token)
+        session_timeout = data.get("sessionTimeout")
+        if isinstance(session_timeout, int) and session_timeout > 0:
+            self._session_timeout = session_timeout
 
     def _check_upstream_status(
         self, resp: httpx.Response, *, on_login: bool = False
@@ -140,7 +238,32 @@ class WisemanClient:
                 retryable=False,
             )
 
-    async def login(self, username: str, password: str) -> LoginResult:
+    async def get_turnstile_config(self) -> dict[str, Any]:
+        resp = await self._request(
+            "GET",
+            f"{self.portal_api}/user/auth/turnstile",
+            headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/"},
+        )
+        self._check_upstream_status(resp)
+        if resp.status_code >= 400:
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Portal turnstile config failed with HTTP {resp.status_code}",
+                http_status=502,
+                retryable=True,
+            )
+        try:
+            data = resp.json()
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    async def login(
+        self,
+        username: str,
+        password: str,
+        turnstile_token: str | None = None,
+    ) -> LoginResult:
         clean_user = username.strip()
         if not clean_user or not password:
             raise WisemanError(
@@ -152,43 +275,72 @@ class WisemanClient:
         if clean_user.lower().startswith("hkcnp"):
             return await self._login_legacy(clean_user, password)
 
-        portal_headers = {
-            "Origin": PORTAL_BASE,
-            "Referer": f"{PORTAL_BASE}/",
-            "Content-Type": "application/json",
-        }
-        resp = await self._request(
-            "POST",
-            f"{PORTAL_API}/user/auth/login",
-            json={"username": clean_user, "password": password},
-            headers=portal_headers,
-        )
-        self._check_upstream_status(resp, on_login=True)
+        clean_turnstile = (turnstile_token or "").strip()
+        self.is_legacy = False
 
-        if resp.status_code >= 400:
-            raise WisemanError(
-                ErrorCode.UPSTREAM_ERROR,
-                f"Portal login failed with HTTP {resp.status_code}",
-                http_status=502,
-                retryable=False,
-            )
-
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-
-        if isinstance(body, dict) and body.get("returnUrl") and body.get("otp"):
-            parsed_ret = urlparse(str(body["returnUrl"]))
-            ret_origin = f"{parsed_ret.scheme}://{parsed_ret.netloc}"
-            self.portal_base = ret_origin
-            otp_resp = await self._request(
+        if not clean_turnstile:
+            body = await browser_portal_login(clean_user, password)
+        else:
+            login_payload = {
+                "username": clean_user,
+                "password": password,
+                "turnstileToken": clean_turnstile,
+            }
+            portal_headers = {
+                "Origin": PORTAL_BASE,
+                "Referer": f"{PORTAL_BASE}/",
+                "Content-Type": "application/json",
+            }
+            resp = await self._request(
                 "POST",
-                f"{self.portal_api}/user/auth/otp/login",
-                json={"otp": body["otp"]},
-                headers={"Origin": self.portal_base, "Referer": str(body["returnUrl"])},
+                f"{self.portal_api}/user/auth/login",
+                json=login_payload,
+                headers=portal_headers,
             )
-            self._check_upstream_status(otp_resp, on_login=True)
+            self._check_upstream_status(resp, on_login=True)
+
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+
+            if resp.status_code >= 400:
+                err_code = (
+                    body.get("errorCode") if isinstance(body, dict) else None
+                )
+                if err_code == "AUTH_TURNSTILE_FAILED":
+                    raise WisemanError(
+                        ErrorCode.TURNSTILE_FAILED,
+                        "Human verification failed; please try again",
+                        http_status=400,
+                    )
+                raise WisemanError(
+                    ErrorCode.UPSTREAM_ERROR,
+                    f"Portal login failed with HTTP {resp.status_code}",
+                    http_status=502,
+                    retryable=False,
+                )
+
+        if not isinstance(body, dict):
+            body = {}
+        return await self._finish_portal_login(body, clean_user)
+
+    async def login_with_tokens(
+        self, username: str, tokens: dict[str, Any]
+    ) -> LoginResult:
+        """Finish a Portal login using pre-captured auth tokens (e.g. from VNC login)."""
+
+        self.is_legacy = False
+        return await self._finish_portal_login(tokens, username.strip())
+
+    async def _finish_portal_login(
+        self, body: dict[str, Any], clean_user: str
+    ) -> LoginResult:
+        self._store_tokens(body)
+        login_user_raw = body.get("user")
+        login_user: dict[str, Any] = (
+            login_user_raw if isinstance(login_user_raw, dict) else {}
+        )
 
         me_resp = await self._request(
             "GET",
@@ -196,12 +348,17 @@ class WisemanClient:
             headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/home"},
         )
         self._check_upstream_status(me_resp)
-        me_data = me_resp.json()
+        me_data: dict[str, Any] = me_resp.json()
         user = UserInfo(
-            id=str(me_data.get("id") or ""),
-            username=str(me_data.get("username") or clean_user),
-            name=str(me_data.get("name") or me_data.get("nameZh") or clean_user),
-            role=str(me_data.get("role") or "student"),
+            id=str(me_data.get("id") or login_user.get("id") or ""),
+            username=str(me_data.get("username") or login_user.get("username") or clean_user),
+            name=str(
+                me_data.get("name")
+                or me_data.get("nameZh")
+                or login_user.get("name")
+                or clean_user
+            ),
+            role=str(me_data.get("role") or login_user.get("role") or "student"),
         )
 
         prog_resp = await self._request(
@@ -532,10 +689,18 @@ class WisemanClient:
             pass
         if not self.is_legacy:
             try:
+                headers = {"Origin": self.portal_base, "Referer": f"{self.portal_base}/home"}
+                if self._access_token:
+                    headers["Authorization"] = f"Bearer {self._access_token}"
+                payload: dict[str, str] = {}
+                if self._refresh_token:
+                    payload["refreshToken"] = self._refresh_token
                 await self._http.post(
                     f"{self.portal_api}/user/auth/logout",
-                    json={},
-                    headers={"Origin": self.portal_base, "Referer": f"{self.portal_base}/home"},
+                    json=payload,
+                    headers=headers,
                 )
             except Exception:
                 pass
+        self._access_token = None
+        self._refresh_token = None

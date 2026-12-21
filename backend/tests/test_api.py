@@ -23,11 +23,28 @@ class FakeWisemanClient:
         self.logged_out = False
         self.closed = False
 
-    async def login(self, username: str, password: str) -> LoginResult:
+    async def get_turnstile_config(self):
+        return {
+            "siteKey": "test-key",
+            "login": {"show": True, "required": True},
+            "form": {"show": True, "required": True},
+        }
+
+    async def login(
+        self, username: str, password: str, turnstile_token: str | None = None
+    ) -> LoginResult:
+        self.last_turnstile_token = turnstile_token
         if self.mode == "bad_creds" or password == "wrong":
             raise WisemanError(ErrorCode.INVALID_CREDENTIALS, "Invalid username or password", 401)
         if self.mode == "rate_limit":
             raise WisemanError(ErrorCode.RATE_LIMITED, "Too many attempts", 429, retryable=True)
+        return self._build_login_result(username)
+
+    async def login_with_tokens(self, username: str, tokens: dict) -> LoginResult:
+        self.last_tokens = tokens
+        return self._build_login_result(username)
+
+    def _build_login_result(self, username: str) -> LoginResult:
         return LoginResult(
             user=UserInfo(id="u1", username=username, name="Test Student", role="student"),
             programmes=[
@@ -125,6 +142,104 @@ class FakeWisemanClient:
         self.closed = True
 
 
+class FakeVncSession:
+    def __init__(self, session_id: str, username: str) -> None:
+        self.id = session_id
+        self.username = username
+        self.remaining_seconds = 300
+
+    async def wait_for_tokens(self) -> dict:
+        return {
+            "accessToken": "vnc-at",
+            "refreshToken": "vnc-rt",
+            "user": {"id": "u1", "username": self.username, "name": "Test Student"},
+        }
+
+
+class FakeVncLoginManager:
+    def __init__(self) -> None:
+        self.sessions: dict[str, FakeVncSession] = {}
+        self.removed: list[str] = []
+        self.cancelled: list[str] = []
+
+    def start_sweeper(self) -> None:
+        pass
+
+    async def close_all(self) -> None:
+        pass
+
+    async def start_session(self, username: str, password: str) -> FakeVncSession:
+        session = FakeVncSession(f"vnc-{len(self.sessions) + 1}", username)
+        self.sessions[session.id] = session
+        return session
+
+    def get(self, session_id: str):
+        return self.sessions.get(session_id)
+
+    async def remove(self, session_id: str) -> None:
+        self.removed.append(session_id)
+        self.sessions.pop(session_id, None)
+
+    async def cancel(self, session_id: str) -> bool:
+        self.cancelled.append(session_id)
+        return self.sessions.pop(session_id, None) is not None
+
+
+@pytest.mark.asyncio
+async def test_vnc_browser_login_flow() -> None:
+    vnc = FakeVncLoginManager()
+    clients: list[FakeWisemanClient] = []
+
+    def factory() -> FakeWisemanClient:
+        c = FakeWisemanClient()
+        clients.append(c)
+        return c
+
+    app = create_app(
+        session_manager=SessionManager(ttl_seconds=60),
+        client_factory=factory,
+        vnc_login_manager=vnc,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        legacy = await client.post(
+            "/api/auth/browser/start",
+            json={"username": "hkcnp12345", "password": "pw"},
+        )
+        assert legacy.status_code == 200
+        assert legacy.json() == {"mode": "legacy"}
+
+        started = await client.post(
+            "/api/auth/browser/start",
+            json={"username": "stu", "password": "secret"},
+        )
+        assert started.status_code == 200
+        data = started.json()
+        assert data["mode"] == "vnc"
+        assert data["ws_path"] == f"/api/auth/browser/{data['session_id']}/vnc"
+        assert data["expires_in"] == 300
+
+        completed = await client.post(
+            f"/api/auth/browser/{data['session_id']}/complete"
+        )
+        assert completed.status_code == 200
+        body = completed.json()
+        assert body["session_token"]
+        assert body["user"]["name"] == "Test Student"
+        assert clients[-1].last_tokens["accessToken"] == "vnc-at"
+        assert data["session_id"] in vnc.removed
+
+        missing = await client.post("/api/auth/browser/unknown/complete")
+        assert missing.status_code == 404
+
+        cancel_res = await client.post(
+            "/api/auth/browser/unknown/cancel"
+        )
+        assert cancel_res.status_code == 200
+        assert cancel_res.json() == {"ok": True}
+
+
 @pytest.mark.asyncio
 async def test_login_errors_and_success_lifecycle() -> None:
     holder: list[FakeWisemanClient] = []
@@ -141,8 +256,16 @@ async def test_login_errors_and_success_lifecycle() -> None:
         assert r_bad.json()["error"]["code"] == "INVALID_CREDENTIALS"
         assert holder[-1].closed is True
 
-        r_ok = await client.post("/api/auth/login", json={"username": "stu", "password": "secret"})
+        r_ts = await client.get("/api/auth/turnstile")
+        assert r_ts.status_code == 200
+        assert r_ts.json()["siteKey"] == "test-key"
+
+        r_ok = await client.post(
+            "/api/auth/login",
+            json={"username": "stu", "password": "secret", "turnstile_token": "ts-test"},
+        )
         assert r_ok.status_code == 200
+        assert holder[-1].last_turnstile_token == "ts-test"
         data = r_ok.json()
         token = data["session_token"]
         assert data["user"]["name"] == "Test Student"

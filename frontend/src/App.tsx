@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { setTheme } from "mdui/functions/setTheme.js";
 import {
   ApiError,
+  cancelBrowserLogin,
   cancelScoringTask,
+  completeBrowserLogin,
   createScoringTask,
   fetchLessons,
   formatApiError,
@@ -10,6 +12,7 @@ import {
   getTaskSummary,
   loginWiseman,
   logoutWiseman,
+  startBrowserLogin,
   streamTaskEvents,
 } from "./api";
 import { ExecutionConsole } from "./components/ExecutionConsole";
@@ -18,9 +21,11 @@ import { LessonFilters, type LessonFilterState } from "./components/LessonFilter
 import { LessonTable } from "./components/LessonTable";
 import { LoginCard } from "./components/LoginCard";
 import { ScoreConfigPanel } from "./components/ScoreConfigPanel";
+import { VncLoginModal } from "./components/VncLoginModal";
 import type {
   LessonItem,
   LevelInfo,
+  LoginResponse,
   ProgrammeInfo,
   TaskConfig,
   TaskEvent,
@@ -74,6 +79,12 @@ export function App() {
   );
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [vncSession, setVncSession] = useState<{
+    id: string;
+    wsPath: string;
+    expiresIn: number;
+  } | null>(null);
+  const loginAbortRef = useRef<AbortController | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -274,31 +285,70 @@ export function App() {
   useEffect(() => {
     return () => {
       sseAbortRef.current?.abort();
+      loginAbortRef.current?.abort();
     };
+  }, []);
+
+  const applyLoginResponse = useCallback((res: LoginResponse) => {
+    sessionStorage.setItem(SESSION_KEY, res.session_token);
+    setSessionToken(res.session_token);
+    setUser(res.user);
+    setProgrammes(res.programmes);
+    setActiveProgrammeId(res.active_programme_id);
+    setLevels(res.levels);
+    setActiveLevelId(res.active_level_id);
+    setLessons(res.lessons);
+    setSelectedIds(new Set());
+    setTask(null);
+    setEvents([]);
+    setFilters(DEFAULT_FILTERS);
   }, []);
 
   const handleLogin = async (username: string, password: string) => {
     setLoginLoading(true);
     setLoginError(null);
     try {
-      const res = await loginWiseman(username, password);
-      sessionStorage.setItem(SESSION_KEY, res.session_token);
-      setSessionToken(res.session_token);
-      setUser(res.user);
-      setProgrammes(res.programmes);
-      setActiveProgrammeId(res.active_programme_id);
-      setLevels(res.levels);
-      setActiveLevelId(res.active_level_id);
-      setLessons(res.lessons);
-      setSelectedIds(new Set());
-      setTask(null);
-      setEvents([]);
-      setFilters(DEFAULT_FILTERS);
+      const started = await startBrowserLogin(username, password);
+      if (started.mode === "legacy") {
+        const res = await loginWiseman(username, password);
+        applyLoginResponse(res);
+        return;
+      }
+
+      setVncSession({
+        id: started.session_id,
+        wsPath: started.ws_path,
+        expiresIn: started.expires_in,
+      });
+      const controller = new AbortController();
+      loginAbortRef.current = controller;
+      try {
+        const res = await completeBrowserLogin(
+          started.session_id,
+          controller.signal
+        );
+        applyLoginResponse(res);
+      } finally {
+        if (loginAbortRef.current === controller) {
+          loginAbortRef.current = null;
+        }
+        setVncSession(null);
+      }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setLoginError(formatApiError(err));
     } finally {
       setLoginLoading(false);
     }
+  };
+
+  const handleCancelVncLogin = () => {
+    const current = vncSession;
+    if (!current) return;
+    loginAbortRef.current?.abort();
+    void cancelBrowserLogin(current.id).catch(() => {});
+    setVncSession(null);
+    setLoginLoading(false);
   };
 
   const handleLogout = async () => {
@@ -472,13 +522,22 @@ export function App() {
 
   if (!sessionToken || !user) {
     return (
-      <LoginCard
-        loading={loginLoading}
-        error={loginError}
-        dark={dark}
-        onToggleTheme={() => setDark((d) => !d)}
-        onSubmit={handleLogin}
-      />
+      <>
+        <LoginCard
+          loading={loginLoading}
+          error={loginError}
+          dark={dark}
+          onToggleTheme={() => setDark((d) => !d)}
+          onSubmit={handleLogin}
+        />
+        {vncSession && (
+          <VncLoginModal
+            wsPath={vncSession.wsPath}
+            expiresIn={vncSession.expiresIn}
+            onCancel={handleCancelVncLogin}
+          />
+        )}
+      </>
     );
   }
 

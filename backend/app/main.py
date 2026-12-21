@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
 
-from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import settings
 from .errors import ErrorCode, WisemanError
 from .models import (
+    BrowserStartResponse,
     LessonsResponse,
     LoginRequest,
     LoginResponse,
@@ -23,6 +24,7 @@ from .models import (
 )
 from .session_store import SessionContext, SessionManager
 from .task_manager import ScoringTask
+from .vnc_login import VncLoginManager
 from .wiseman_client import WisemanClient
 
 
@@ -35,16 +37,20 @@ def create_app(
     session_manager: SessionManager | None = None,
     client_factory: Callable[[], WisemanClient] = default_client_factory,
     static_dir: Path | None = None,
+    vnc_login_manager: VncLoginManager | None = None,
 ) -> FastAPI:
     manager = session_manager or SessionManager()
+    vnc_manager = vnc_login_manager or VncLoginManager()
     resolved_static = static_dir if static_dir is not None else settings.static_dir
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         manager.start_cleanup_loop()
+        vnc_manager.start_sweeper()
         try:
             yield
         finally:
+            await vnc_manager.close_all()
             await manager.shutdown()
 
     app = FastAPI(
@@ -53,6 +59,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.session_manager = manager
+    app.state.vnc_login_manager = vnc_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -78,15 +85,7 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.post("/api/auth/login", response_model=LoginResponse)
-    async def login(payload: LoginRequest) -> LoginResponse:
-        client = client_factory()
-        try:
-            result = await client.login(payload.username, payload.password)
-        except Exception:
-            await client.aclose()
-            raise
-
+    def register_login_result(client: WisemanClient, result) -> LoginResponse:
         ctx = manager.create_session(
             client=client,
             user=result.user,
@@ -105,6 +104,83 @@ def create_app(
             active_level_id=ctx.active_level_id,
             lessons=result.lessons,
         )
+
+    @app.get("/api/auth/turnstile")
+    async def get_turnstile() -> dict:
+        client = client_factory()
+        try:
+            return await client.get_turnstile_config()
+        finally:
+            await client.aclose()
+
+    @app.post("/api/auth/login", response_model=LoginResponse)
+    async def login(payload: LoginRequest) -> LoginResponse:
+        client = client_factory()
+        try:
+            result = await client.login(
+                payload.username,
+                payload.password,
+                payload.turnstile_token,
+            )
+        except Exception:
+            await client.aclose()
+            raise
+        return register_login_result(client, result)
+
+    @app.post(
+        "/api/auth/browser/start",
+        response_model=BrowserStartResponse,
+        response_model_exclude_none=True,
+    )
+    async def start_browser_login(payload: LoginRequest) -> BrowserStartResponse:
+        clean_user = payload.username.strip()
+        if not clean_user or not payload.password:
+            raise WisemanError(
+                ErrorCode.VALIDATION_ERROR,
+                "Username and password are required",
+                http_status=400,
+            )
+        if clean_user.lower().startswith("hkcnp"):
+            return BrowserStartResponse(mode="legacy")
+
+        session = await vnc_manager.start_session(clean_user, payload.password)
+        return BrowserStartResponse(
+            mode="vnc",
+            session_id=session.id,
+            ws_path=f"/api/auth/browser/{session.id}/vnc",
+            expires_in=session.remaining_seconds,
+        )
+
+    @app.post(
+        "/api/auth/browser/{session_id}/complete", response_model=LoginResponse
+    )
+    async def complete_browser_login(session_id: str) -> LoginResponse:
+        session = vnc_manager.get(session_id)
+        if session is None:
+            raise WisemanError(
+                ErrorCode.NOT_FOUND,
+                "Browser login session not found or expired",
+                http_status=404,
+            )
+        client = client_factory()
+        try:
+            tokens = await session.wait_for_tokens()
+            result = await client.login_with_tokens(session.username, tokens)
+        except Exception:
+            await client.aclose()
+            await vnc_manager.remove(session_id)
+            raise
+        await vnc_manager.remove(session_id)
+        return register_login_result(client, result)
+
+    @app.post("/api/auth/browser/{session_id}/cancel")
+    async def cancel_browser_login(session_id: str) -> dict[str, bool]:
+        await vnc_manager.cancel(session_id)
+        return {"ok": True}
+
+    @app.websocket("/api/auth/browser/{session_id}/vnc")
+    async def stream_browser_login_vnc(websocket: WebSocket, session_id: str) -> None:
+        await vnc_manager.relay(websocket, session_id)
 
     @app.post("/api/auth/logout")
     async def logout(
