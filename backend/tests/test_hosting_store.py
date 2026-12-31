@@ -1,8 +1,12 @@
+import concurrent.futures
 import os
+import sqlite3
 import stat
+import threading
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 from app.hosting_store import (
     HostedAccountRecord,
@@ -39,6 +43,15 @@ def _account(
         created_at=created_at,
         updated_at=updated_at,
     )
+
+
+def _raw_db_bytes(db_path: Path) -> bytes:
+    raw = b""
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(str(db_path) + suffix)
+        if path.exists():
+            raw += path.read_bytes()
+    return raw
 
 
 def _run(run_id: str, account_id: str, started_at: str, **kwargs) -> HostedRunRecord:
@@ -245,3 +258,119 @@ def test_update_existing_account_preserves_id_and_created_at(tmp_path: Path):
     assert loaded.score_max == 20
     assert loaded.updated_at == "2026-01-02T00:00:00+00:00"
     assert len(store.list_accounts()) == 1
+
+
+def test_existing_weak_key_file_tightened_and_unsafe_key_paths_rejected(tmp_path: Path):
+    data_dir = tmp_path / "weak"
+    data_dir.mkdir(mode=0o700)
+    key_path = data_dir / "hosting.key"
+    key_path.write_bytes(Fernet.generate_key())
+    os.chmod(key_path, 0o644)
+
+    store = HostingStore(data_dir / "hosting.db")
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+    token = store.encrypt_json({"refresh_token": "secret-rt"})
+    assert HostingStore(data_dir / "hosting.db").decrypt_json(token) == {
+        "refresh_token": "secret-rt"
+    }
+
+    target = tmp_path / "real.key"
+    target.write_bytes(Fernet.generate_key())
+    os.chmod(target, 0o600)
+    link_dir = tmp_path / "symlink"
+    link_dir.mkdir(mode=0o700)
+    (link_dir / "hosting.key").symlink_to(target)
+    with pytest.raises(ValueError):
+        HostingStore(link_dir / "hosting.db")
+
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir(mode=0o700)
+    bad_key = bad_dir / "hosting.key"
+    bad_key.write_bytes(b"not-a-key")
+    os.chmod(bad_key, 0o600)
+    with pytest.raises(ValueError):
+        HostingStore(bad_dir / "hosting.db")
+
+
+def test_data_dir_db_sidecar_permissions_and_unrelated_files_untouched(
+    tmp_path: Path,
+):
+    data_dir = tmp_path / "data"
+    db_path = data_dir / "hosting.db"
+    store = HostingStore(db_path)
+    assert stat.S_IMODE(os.stat(data_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+
+    other = data_dir / "unrelated.txt"
+    other.write_text("keep me")
+    os.chmod(other, 0o644)
+
+    ext = sqlite3.connect(db_path)
+    try:
+        ext.execute("CREATE TABLE IF NOT EXISTS external_marker (x INTEGER)")
+        ext.commit()
+        sidecars = [
+            Path(str(db_path) + suffix) for suffix in ("-wal", "-shm")
+        ]
+        for sidecar in sidecars:
+            assert sidecar.exists()
+            os.chmod(sidecar, 0o644)
+        store.save_account(_account("alice"))
+        for sidecar in sidecars:
+            assert stat.S_IMODE(os.stat(sidecar).st_mode) == 0o600
+    finally:
+        ext.close()
+
+    os.chmod(db_path, 0o644)
+    HostingStore(db_path)
+    assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(other).st_mode) == 0o644
+
+
+def test_delete_account_erases_deleted_credentials_from_disk(tmp_path: Path):
+    db_path = tmp_path / "hosting.db"
+    store = HostingStore(db_path)
+    ciphertext = store.encrypt_json({"refresh_token": "secret-rt"})
+    marker = "DELETE-MARKER-credential-12345"
+    store.save_account(
+        _account("alice", account_id="acct-1", credential_ciphertext=ciphertext)
+    )
+    store.save_account(
+        _account("bob", account_id="acct-2", credential_ciphertext=marker)
+    )
+
+    before = _raw_db_bytes(db_path)
+    assert ciphertext.encode() in before
+    assert marker.encode() in before
+    assert b"secret-rt" not in before
+
+    assert store.delete_account("alice") is True
+    assert store.delete_account("bob") is True
+    after = _raw_db_bytes(db_path)
+    assert ciphertext.encode() not in after
+    assert marker.encode() not in after
+    assert b"secret-rt" not in after
+    assert store.list_accounts() == []
+
+
+def test_concurrent_initialization_converges_on_one_key(tmp_path: Path):
+    db_path = tmp_path / "data" / "hosting.db"
+    workers = 6
+    barrier = threading.Barrier(workers)
+
+    def make_token(index: int) -> tuple[int, str]:
+        barrier.wait()
+        store = HostingStore(db_path)
+        return index, store.encrypt_json({"worker": index})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(make_token, range(workers)))
+
+    key_path = db_path.parent / "hosting.key"
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+    store = HostingStore(db_path)
+    for index, token in results:
+        assert store.decrypt_json(token) == {"worker": index}
+    assert not [
+        path for path in db_path.parent.iterdir() if path.name.endswith(".tmp")
+    ]

@@ -7,10 +7,15 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
+import stat
+import time
 from typing import Any, Iterator
 
 from cryptography.fernet import Fernet
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def normalize_account_key(username: str) -> str:
@@ -218,9 +223,119 @@ class HostingStore:
         self, db_path: Path | str, *, encryption_key: str | None = None
     ) -> None:
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_data_dir()
         self._fernet = self._build_fernet(encryption_key)
+        self._ensure_db_file()
         self._init_schema()
+
+    def _ensure_data_dir(self) -> None:
+        parent = self._db_path.parent
+        missing: list[Path] = []
+        current = parent
+        while not current.exists() and not current.is_symlink():
+            missing.append(current)
+            if current.parent == current:
+                break
+            current = current.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for directory in reversed(missing):
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+
+    def _key_path(self) -> Path:
+        return self._db_path.parent / "hosting.key"
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+    def _read_key_file(self, key_path: Path) -> Fernet:
+        try:
+            fd = os.open(key_path, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError as exc:
+            raise ValueError(
+                f"Unsafe or unreadable hosting encryption key file: {key_path}"
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(
+                    f"Hosting encryption key path is not a regular file: {key_path}"
+                )
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise ValueError(
+                    "Hosting encryption key file is not owned by the current user: "
+                    f"{key_path}"
+                )
+            if info.st_mode & 0o077:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    raise ValueError(
+                        "Unable to restrict hosting encryption key permissions: "
+                        f"{key_path}"
+                    ) from exc
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+
+        key = b"".join(chunks).strip()
+        try:
+            return Fernet(key)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid hosting encryption key file: {key_path}"
+            ) from exc
+
+    def _create_key_file(self, key_path: Path) -> bytes | None:
+        """Atomically create the key file; return the key if we created it."""
+        key = Fernet.generate_key()
+        tmp_path = key_path.parent / (
+            f".hosting.key.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        )
+        try:
+            fd = os.open(
+                tmp_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                0o600,
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"Unable to create hosting encryption key file: {key_path}"
+            ) from exc
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                self._write_all(fd, key)
+                os.fsync(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
+            try:
+                os.link(tmp_path, key_path)
+            except FileExistsError:
+                return None
+            except OSError as exc:
+                raise ValueError(
+                    f"Unable to create hosting encryption key file: {key_path}"
+                ) from exc
+            return key
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def _build_fernet(self, encryption_key: str | None) -> Fernet:
         if encryption_key is not None:
@@ -230,42 +345,132 @@ class HostingStore:
             except (ValueError, TypeError) as exc:
                 raise ValueError("Invalid hosting encryption key") from exc
 
-        key_path = self._db_path.parent / "hosting.key"
-        if key_path.exists():
-            key = key_path.read_bytes().strip()
-        else:
-            key = Fernet.generate_key()
-            key_path.write_bytes(key)
-            os.chmod(key_path, 0o600)
+        key_path = self._key_path()
+        if not os.path.lexists(key_path):
+            created_key = self._create_key_file(key_path)
+            if created_key is not None:
+                return Fernet(created_key)
+        return self._read_key_file(key_path)
+
+    def _ensure_db_file(self) -> None:
         try:
-            return Fernet(key)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"Invalid hosting encryption key file: {key_path}") from exc
+            fd = os.open(
+                self._db_path,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                0o600,
+            )
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ValueError(
+                f"Unable to create hosting database file: {self._db_path}"
+            ) from exc
+        else:
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            return
+
+        try:
+            fd = os.open(self._db_path, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError as exc:
+            raise ValueError(
+                f"Unsafe hosting database file: {self._db_path}"
+            ) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(
+                    f"Hosting database path is not a regular file: {self._db_path}"
+                )
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    raise ValueError(
+                        f"Unable to restrict hosting database permissions: "
+                        f"{self._db_path}"
+                    ) from exc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _restrict_file(path: Path) -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) != 0o600:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
+    def _restrict_db_files(self) -> None:
+        base = str(self._db_path)
+        for path in (base, base + "-wal", base + "-shm"):
+            self._restrict_file(Path(path))
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self._db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA foreign_keys = ON")
         try:
-            yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA secure_delete = ON")
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                self._restrict_db_files()
         finally:
             conn.close()
 
     def _init_schema(self) -> None:
+        deadline = time.monotonic() + 5.0
+        while True:
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA secure_delete = ON")
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.executescript(_SCHEMA)
+                conn.commit()
+                self._restrict_db_files()
+                break
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if (
+                    "locked" not in message and "busy" not in message
+                ) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+            finally:
+                conn.close()
+        self._restrict_db_files()
+
+    def _compact_after_delete(self) -> None:
         conn = sqlite3.connect(self._db_path, timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA busy_timeout = 5000")
-            conn.executescript(_SCHEMA)
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
+            self._restrict_db_files()
         finally:
             conn.close()
+        self._restrict_db_files()
 
     def encrypt_json(self, payload: dict[str, Any]) -> str:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -355,6 +560,7 @@ class HostingStore:
             conn.execute(
                 "DELETE FROM hosted_accounts WHERE id = ?", (row["id"],)
             )
+        self._compact_after_delete()
         return True
 
     def create_run(self, run: HostedRunRecord) -> None:
