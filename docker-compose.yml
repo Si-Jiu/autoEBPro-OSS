@@ -11,6 +11,14 @@ services:
       SESSION_TTL_SECONDS: "${SESSION_TTL_SECONDS:-1800}"
       SESSION_CLEANUP_INTERVAL: "${SESSION_CLEANUP_INTERVAL:-60}"
       UPSTREAM_TIMEOUT: "${UPSTREAM_TIMEOUT:-30.0}"
+      HOSTING_DB_PATH: "${HOSTING_DB_PATH:-/app/data/hosting.db}"
+      HOSTING_ENCRYPTION_KEY: "${HOSTING_ENCRYPTION_KEY:-}"
+      HOSTING_SCHEDULER_INTERVAL: "${HOSTING_SCHEDULER_INTERVAL:-30}"
+      HOSTING_MAX_CONCURRENCY: "${HOSTING_MAX_CONCURRENCY:-1}"
+      HOSTING_SCHEDULE: "${HOSTING_SCHEDULE:-0 0 * * 0}"
+      HOSTING_TIMEZONE: "${HOSTING_TIMEZONE:-Asia/Hong_Kong}"
+    volumes:
+      - hosting-data:/app/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -24,3 +32,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  hosting-data:

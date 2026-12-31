@@ -12,7 +12,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000 \
-    STATIC_DIR=/app/static
+    STATIC_DIR=/app/static \
+    HOSTING_DB_PATH=/app/data/hosting.db
 
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
@@ -31,6 +32,8 @@ COPY backend/app ./app
 COPY --from=frontend-builder /frontend/dist ./static
 
 RUN useradd --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/data \
+    && chmod 700 /app/data \
     && chown -R appuser:appuser /app
 USER appuser
 
