@@ -630,3 +630,144 @@ def test_restore_legacy_rejects_non_dict_cookie_entries_and_missing_list() -> No
     del state["cookies"]
     with pytest.raises(ValueError):
         client.restore_session_state(state)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_url"),
+    [
+        ("portal_base", "https://portal.wiseman.com.hk:8443"),
+        ("lms_base_url", "https://lms1.wiseman.com.hk:8080"),
+        ("portal_base", "https://portal.wiseman.com.hk:abc"),
+    ],
+)
+def test_restore_session_state_rejects_non_default_base_url_ports(
+    field: str, bad_url: str
+) -> None:
+    client = _new_client()
+    state = _portal_session_state()
+    state[field] = bad_url
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client.portal_base == PORTAL_BASE
+    assert client.lms_base_url == DEFAULT_LMS_BASE
+
+
+def test_restore_base_urls_normalizes_trailing_slash_and_accepts_default_port() -> None:
+    client = _new_client()
+    client.restore_session_state(
+        _portal_session_state(
+            portal_base="https://portal.wiseman.com.hk/",
+            lms_base_url="https://lms1.wiseman.com.hk:443/",
+        )
+    )
+    assert client.portal_base == "https://portal.wiseman.com.hk"
+    assert client.lms_base_url == "https://lms1.wiseman.com.hk:443"
+    assert client.portal_api == "https://portal.wiseman.com.hk/api"
+
+
+def test_restore_portal_session_clears_stale_cookies() -> None:
+    client = _new_client()
+    client._http.cookies.set("STALE", "old", domain="lms1.wiseman.com.hk", path="/")
+    client.restore_session_state(_portal_session_state())
+    assert client._http.cookies.get("STALE") is None
+    assert client._refresh_token == "rt-1"
+
+
+@pytest.mark.parametrize(
+    "bad_launch_url",
+    [
+        "http://lms1.wiseman.com.hk/lms/user/otpLogin.do",
+        "ftp://lms1.wiseman.com.hk/lms/user/otpLogin.do",
+        "https://evil.com/lms/user/otpLogin.do",
+        "https://wiseman.com.hk.evil.com/lms/user/otpLogin.do",
+        "https://evilwiseman.com.hk/lms/user/otpLogin.do",
+        "https://user:pass@lms1.wiseman.com.hk/lms/user/otpLogin.do",
+        "https://user@lms1.wiseman.com.hk/lms/user/otpLogin.do",
+        "https://lms1.wiseman.com.hk:8443/lms/user/otpLogin.do",
+        "",
+        "not-a-url",
+        123,
+    ],
+)
+def test_restore_portal_rejects_invalid_programme_launch_url(
+    bad_launch_url: object,
+) -> None:
+    client = _new_client()
+    state = _portal_session_state(
+        programme={"id": "p1", "source": "portal", "launch_url": bad_launch_url}
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client._refresh_token is None
+
+
+def test_restore_legacy_rejects_invalid_programme_launch_url() -> None:
+    client = _new_client()
+    state = _legacy_session_state(
+        programme={
+            "id": "legacy-eb",
+            "source": "legacy",
+            "launch_url": "https://evil.com/lms/user/secure/course/eb/select_level/",
+        }
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client.is_legacy is False
+    assert client._http.cookies.get("JSESSIONID") is None
+
+
+def test_restore_portal_rejects_legacy_programme_source() -> None:
+    client = _new_client()
+    state = _portal_session_state(
+        programme={
+            "id": "legacy-eb",
+            "source": "legacy",
+            "launch_url": (
+                "https://lms1.wiseman.com.hk/lms/user/secure/course/eb/select_level/"
+            ),
+        }
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client._refresh_token is None
+
+
+@pytest.mark.parametrize("bad_programme", ["legacy", 123, ["p1"]])
+def test_restore_rejects_non_dict_programme(bad_programme: object) -> None:
+    client = _new_client()
+    with pytest.raises(ValueError):
+        client.restore_session_state(
+            _portal_session_state(programme=bad_programme)
+        )
+    assert client._refresh_token is None
+
+
+def test_restore_accepts_valid_programme_launch_url_preserved() -> None:
+    programme = {
+        "id": "p1",
+        "name": "EB",
+        "short_name": "EB",
+        "slug": "eb",
+        "launch_url": "https://lms1.wiseman.com.hk/lms/user/otpLogin.do?source=portal",
+        "source": "portal",
+        "school_name": "",
+    }
+    state = _portal_session_state(programme=programme)
+    client = _new_client()
+    client.restore_session_state(state)
+    assert state["programme"]["launch_url"] == programme["launch_url"]
+    assert client._refresh_token == "rt-1"
+
+    client.restore_session_state(_portal_session_state(programme={"launch_url": None}))
+    assert client._refresh_token == "rt-1"
+
+    legacy_programme = {
+        "id": "legacy-eb",
+        "source": "legacy",
+        "launch_url": (
+            "https://2021-lms1.wiseman.com.hk/lms/user/secure/course/eb/select_level/"
+        ),
+    }
+    client.restore_session_state(_legacy_session_state(programme=legacy_programme))
+    assert client.is_legacy is True
+    assert client._http.cookies.get("JSESSIONID") == "cookie-1"

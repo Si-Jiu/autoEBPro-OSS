@@ -54,7 +54,9 @@ def _is_wiseman_host(host: str) -> bool:
     return host == _WISEMAN_DOMAIN or host.endswith(f".{_WISEMAN_DOMAIN}")
 
 
-def _validate_wiseman_base_url(value: Any, field_name: str) -> str:
+def _validate_wiseman_url(
+    value: Any, field_name: str, *, allow_path_and_query: bool
+) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Invalid {field_name}")
     if _has_unsafe_chars(value):
@@ -64,16 +66,49 @@ def _validate_wiseman_base_url(value: Any, field_name: str) -> str:
         raise ValueError(f"{field_name} must use https")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{field_name} must not contain user credentials")
-    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
-        raise ValueError(f"{field_name} must not contain a path, query, or fragment")
     try:
-        parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"Invalid {field_name}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"{field_name} must use the default https port")
+    if parsed.fragment:
+        raise ValueError(f"{field_name} must not contain a fragment")
     hostname = parsed.hostname
     if not hostname or not _is_wiseman_host(hostname):
         raise ValueError(f"{field_name} must be a Wiseman host")
+    if not allow_path_and_query:
+        if parsed.query or parsed.path not in ("", "/"):
+            raise ValueError(
+                f"{field_name} must not contain a path, query, or fragment"
+            )
+        if parsed.path == "/":
+            return value[:-1]
     return value
+
+
+def _validate_wiseman_base_url(value: Any, field_name: str) -> str:
+    return _validate_wiseman_url(value, field_name, allow_path_and_query=False)
+
+
+def _validate_programme_state(programme: Any, *, is_legacy: bool) -> None:
+    if programme is None:
+        return
+    if not isinstance(programme, dict):
+        raise ValueError("Invalid programme in session state")
+    source = programme.get("source")
+    if source is not None:
+        if not isinstance(source, str):
+            raise ValueError("Invalid programme source")
+        if not is_legacy and source == "legacy":
+            raise ValueError(
+                "Legacy programme is not allowed in a portal session state"
+            )
+    launch_url = programme.get("launch_url")
+    if launch_url is not None:
+        _validate_wiseman_url(
+            launch_url, "programme.launch_url", allow_path_and_query=True
+        )
 
 
 def _validate_cookie_domain(value: Any, lms_host: str) -> str:
@@ -233,6 +268,7 @@ class WisemanClient:
         is_legacy = state.get("is_legacy", False)
         if not isinstance(is_legacy, bool):
             raise ValueError("Invalid is_legacy flag")
+        _validate_programme_state(state.get("programme"), is_legacy=is_legacy)
 
         prepared_cookies: list[Cookie] = []
         refresh_token: str | None = None
@@ -258,10 +294,10 @@ class WisemanClient:
         self._access_token = None
         self._level_activated = False
         self.active_level_id = None
+        self._http.cookies.jar.clear()
 
         if is_legacy:
             self._refresh_token = None
-            self._http.cookies.jar.clear()
             for cookie in prepared_cookies:
                 self._http.cookies.jar.set_cookie(cookie)
         else:
