@@ -61,6 +61,10 @@ def _validate_wiseman_url(
         raise ValueError(f"Invalid {field_name}")
     if _has_unsafe_chars(value):
         raise ValueError(f"Invalid {field_name}")
+    if not allow_path_and_query and ("?" in value or "#" in value):
+        raise ValueError(f"{field_name} must not contain a query or fragment")
+    if allow_path_and_query and "#" in value:
+        raise ValueError(f"{field_name} must not contain a fragment")
     parsed = urlsplit(value)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"{field_name} must use https")
@@ -82,8 +86,7 @@ def _validate_wiseman_url(
             raise ValueError(
                 f"{field_name} must not contain a path, query, or fragment"
             )
-        if parsed.path == "/":
-            return value[:-1]
+        return f"https://{parsed.netloc}"
     return value
 
 

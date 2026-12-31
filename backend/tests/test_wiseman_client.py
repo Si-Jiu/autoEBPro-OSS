@@ -771,3 +771,45 @@ def test_restore_accepts_valid_programme_launch_url_preserved() -> None:
     client.restore_session_state(_legacy_session_state(programme=legacy_programme))
     assert client.is_legacy is True
     assert client._http.cookies.get("JSESSIONID") == "cookie-1"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_url"),
+    [
+        ("portal_base", "https://portal.wiseman.com.hk/?"),
+        ("portal_base", "https://portal.wiseman.com.hk/#"),
+        ("lms_base_url", "https://lms1.wiseman.com.hk?"),
+        ("lms_base_url", "https://lms1.wiseman.com.hk#"),
+        ("portal_base", "https://portal.wiseman.com.hk/?x=1"),
+    ],
+)
+def test_restore_base_urls_reject_raw_query_or_fragment(
+    field: str, bad_url: str
+) -> None:
+    client = _new_client()
+    state = _portal_session_state()
+    state[field] = bad_url
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client.portal_base == PORTAL_BASE
+    assert client.lms_base_url == DEFAULT_LMS_BASE
+
+
+@pytest.mark.parametrize(
+    "bad_launch_url",
+    [
+        "https://lms1.wiseman.com.hk/lms/user/otpLogin.do#",
+        "https://lms1.wiseman.com.hk/lms/user/otpLogin.do#frag",
+        "https://lms1.wiseman.com.hk/lms/user/otpLogin.do?a=1#",
+    ],
+)
+def test_restore_rejects_programme_launch_url_with_fragment(
+    bad_launch_url: str,
+) -> None:
+    client = _new_client()
+    state = _portal_session_state(
+        programme={"id": "p1", "source": "portal", "launch_url": bad_launch_url}
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client._refresh_token is None
