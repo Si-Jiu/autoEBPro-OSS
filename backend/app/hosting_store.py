@@ -767,6 +767,17 @@ class HostingStore:
             ).fetchone()
         return _row_to_run(row) if row is not None else None
 
+    def list_running_runs(self) -> list[HostedRunRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM hosted_runs
+                WHERE status = 'running'
+                ORDER BY started_at ASC
+                """
+            ).fetchall()
+        return [_row_to_run(row) for row in rows]
+
     def finish_run(self, run: HostedRunRecord) -> None:
         with self._connect() as conn:
             conn.execute(

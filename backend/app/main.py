@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +31,8 @@ from .session_store import SessionContext, SessionManager
 from .task_manager import ScoringTask
 from .vnc_login import VncLoginManager
 from .wiseman_client import WisemanClient
+
+logger = logging.getLogger(__name__)
 
 
 def default_client_factory() -> WisemanClient:
@@ -60,6 +63,7 @@ def create_app(
             scheduler_interval=settings.hosting_scheduler_interval,
             max_concurrency=settings.hosting_max_concurrency,
             is_interactive_busy=manager.has_active_task_for,
+            is_interactive_logged_in=manager.has_active_session_for,
         )
 
     @asynccontextmanager
@@ -118,7 +122,12 @@ def create_app(
             levels=result.levels,
             active_level_id=result.active_level_id,
         )
-        await hosting_service.on_login(ctx)
+        try:
+            await hosting_service.on_login(ctx)
+        except Exception:
+            logger.exception(
+                "Hosting login sync failed for account %s", ctx.user.username
+            )
         return LoginResponse(
             session_token=ctx.token,
             expires_in=ctx.remaining_seconds(),
@@ -212,7 +221,7 @@ def create_app(
         x_session_token: str | None = Header(default=None, alias="X-Session-Token"),
     ) -> dict[str, bool]:
         if x_session_token:
-            ctx = manager.get_session_optional(x_session_token)
+            ctx = manager.peek_session(x_session_token)
             call_upstream_logout = not (
                 ctx is not None and hosting_service.has_account(ctx.user.username)
             )

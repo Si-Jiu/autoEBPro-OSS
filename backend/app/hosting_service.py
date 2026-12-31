@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone as dt_timezone
 import logging
 import random
@@ -83,6 +84,14 @@ def _error_code_value(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+@dataclass
+class _SessionBinding:
+    """Snapshot of the hosted ciphertext expected by one interactive session."""
+
+    epoch: int
+    expected_ciphertext: str | None
+
+
 class HostingService:
     """Runs scheduled hosting rounds and synchronizes hosted credentials."""
 
@@ -100,6 +109,7 @@ class HostingService:
         max_retries: int = 2,
         now: Callable[[], datetime] | None = None,
         is_interactive_busy: Callable[[str], bool] | None = None,
+        is_interactive_logged_in: Callable[[str], bool] | None = None,
     ) -> None:
         self.store = store
         self.client_factory = client_factory
@@ -111,11 +121,15 @@ class HostingService:
         self.retry_backoff_sec = retry_backoff_sec
         self.max_retries = max(0, int(max_retries))
         self._is_interactive_busy = is_interactive_busy
+        self._is_interactive_logged_in = is_interactive_logged_in
         self._now = now or (lambda: datetime.now(dt_timezone.utc))
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduler_task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
+        self._binding_seq = 0
+        self._current_binding_epoch: dict[str, int] = {}
+        self._bindings: dict[str, list[_SessionBinding]] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle / scheduling
@@ -151,6 +165,12 @@ class HostingService:
             if changed:
                 record.updated_at = now_iso
                 self.store.save_account(record)
+
+        for run in self.store.list_running_runs():
+            run.finished_at = now_iso
+            run.status = "failed"
+            run.message = "服务重启中断"
+            self.store.finish_run(run)
 
         if self._scheduler_task is None or self._scheduler_task.done():
             self._scheduler_task = asyncio.create_task(self._scheduler_loop())
@@ -265,14 +285,22 @@ class HostingService:
             expected_ciphertext = (
                 existing.credential_ciphertext if existing is not None else None
             )
-        expected = [expected_ciphertext]
+        self._binding_seq += 1
+        epoch = self._binding_seq
+        binding = _SessionBinding(
+            epoch=epoch, expected_ciphertext=expected_ciphertext
+        )
+        self._current_binding_epoch[account_key] = epoch
+        self._bindings[account_key] = [binding]
 
         def listener() -> None:
             try:
+                if self._current_binding_epoch.get(account_key) != epoch:
+                    return
                 record = self.store.get_account(account_key)
                 if record is None:
                     return
-                if record.credential_ciphertext != expected[0]:
+                if record.credential_ciphertext != binding.expected_ciphertext:
                     return
                 programme = select_hosted_programme(
                     ctx.programmes, ctx.active_programme_id
@@ -284,13 +312,23 @@ class HostingService:
                 record.credential_ciphertext = ciphertext
                 record.updated_at = to_iso(self._now())
                 self.store.save_account(record)
-                expected[0] = ciphertext
+                binding.expected_ciphertext = ciphertext
             except Exception:
                 return
 
         setter = getattr(ctx.client, "set_token_listener", None)
         if callable(setter):
             setter(listener)
+
+    def _sync_current_binding_snapshots(
+        self, account_key: str, ciphertext: str
+    ) -> None:
+        current_epoch = self._current_binding_epoch.get(account_key)
+        if current_epoch is None:
+            return
+        for binding in self._bindings.get(account_key, []):
+            if binding.epoch == current_epoch:
+                binding.expected_ciphertext = ciphertext
 
     def get_hosting(self, ctx: SessionContext) -> HostingAccountView | None:
         key = normalize_account_key(ctx.user.username)
@@ -490,8 +528,37 @@ class HostingService:
                 http_status=404,
             )
         await self._cancel_active(key)
+        self._current_binding_epoch.pop(key, None)
+        self._bindings.pop(key, None)
+        if not self._has_interactive_login(key):
+            await self._best_effort_upstream_logout(record.credential_ciphertext)
         self.store.delete_runs(record.id)
         self.store.delete_account(key)
+
+    def _has_interactive_login(self, account_key: str) -> bool:
+        callback = self._is_interactive_logged_in
+        if callback is None:
+            return False
+        try:
+            return bool(callback(account_key))
+        except Exception:
+            logger.exception("Hosting interactive login check failed")
+            # Be conservative: skip upstream logout when the check errors.
+            return True
+
+    async def _best_effort_upstream_logout(self, ciphertext: str) -> None:
+        client: Any = None
+        try:
+            state = self.store.decrypt_json(ciphertext)
+            client = self.client_factory()
+            client.restore_session_state(state)
+            await client.logout()
+        except Exception:
+            logger.warning("Hosting upstream logout failed", exc_info=True)
+        finally:
+            if client is not None:
+                with suppress(Exception):
+                    await client.aclose()
 
     # ------------------------------------------------------------------
     # Round execution
@@ -566,6 +633,10 @@ class HostingService:
                 record.next_run_at = None
             record.updated_at = finished_iso
             self.store.save_account(record)
+            if credential_matches and credential_ciphertext is not None:
+                self._sync_current_binding_snapshots(
+                    account_key, credential_ciphertext
+                )
         return run
 
     def _resolve_outcome(

@@ -148,7 +148,18 @@ class SessionManager:
             return None
         return ctx
 
-    def has_active_task_for(self, username: str) -> bool:
+    def peek_session(self, token: str | None) -> SessionContext | None:
+        """Return the stored session context regardless of expiry.
+
+        Unlike ``get_session`` this does not validate expiry or touch the
+        sliding TTL, so logout can still inspect ownership of an
+        expired-but-not-yet-purged token.
+        """
+        if not token:
+            return None
+        return self._sessions.get(token)
+
+    def has_active_session_for(self, username: str) -> bool:
         key = username.strip().lower()
         if not key:
             return False
@@ -156,6 +167,15 @@ class SessionManager:
         for ctx in list(self._sessions.values()):
             if ctx.expires_at <= now:
                 continue
+            if ctx.user.username.strip().lower() == key:
+                return True
+        return False
+
+    def has_active_task_for(self, username: str) -> bool:
+        key = username.strip().lower()
+        if not key:
+            return False
+        for ctx in list(self._sessions.values()):
             if ctx.user.username.strip().lower() != key:
                 continue
             if ctx.active_task_id is None:

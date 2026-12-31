@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -302,6 +304,58 @@ async def test_logout_keeps_upstream_credential_for_hosted_account_only(
 
 
 @pytest.mark.asyncio
+async def test_logout_with_expired_present_hosted_session_skips_upstream_logout(
+    tmp_path: Path,
+) -> None:
+    clients, factory = make_factory()
+    app, _, _ = make_app(tmp_path, factory)
+    manager: SessionManager = app.state.session_manager
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        token = await login(client, "Alice")
+        await enable_hosting(client, token)
+        ctx = manager.peek_session(token)
+        assert ctx is not None
+        ctx.expires_at = time.monotonic() - 1
+
+        logout = await client.post(
+            "/api/auth/logout", headers={"X-Session-Token": token}
+        )
+        assert logout.status_code == 200
+        assert clients[0].logged_out is False
+        assert clients[0].closed is True
+        assert manager.peek_session(token) is None
+
+
+@pytest.mark.asyncio
+async def test_login_succeeds_when_hosting_sync_fails(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clients, factory = make_factory()
+    app, _, service = make_app(tmp_path, factory)
+
+    async def boom(ctx) -> None:
+        raise RuntimeError("hosting store unavailable")
+
+    service.on_login = boom  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        with caplog.at_level(logging.ERROR, logger="app.main"):
+            response = await client.post(
+                "/api/auth/login", json={"username": "alice", "password": "secret"}
+            )
+        assert response.status_code == 200, response.text
+        token = response.json()["session_token"]
+        status = await client.get(
+            "/api/session/status", headers={"X-Session-Token": token}
+        )
+        assert status.status_code == 200
+        assert "Hosting login sync failed" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_login_overwrites_credential_clears_reauth_and_does_not_unpause(
     tmp_path: Path,
 ) -> None:
@@ -493,6 +547,22 @@ def test_session_manager_has_active_task_for() -> None:
     ctx.active_task_id = None
     assert manager.has_active_task_for("alice") is False
 
+    # Active tasks in expired-but-present sessions still defer hosting.
+    ctx.active_task_id = "t1"
+    ctx.tasks["t1"] = SimpleNamespace(status="running")
+    ctx.expires_at = time.monotonic() - 1
+    assert manager.has_active_task_for("alice") is True
+
+    # peek_session returns expired contexts without touching their TTL.
+    expired_at = ctx.expires_at
+    assert manager.peek_session(ctx.token) is ctx
+    assert ctx.expires_at == expired_at
+    assert manager.peek_session("missing") is None
+    assert manager.has_active_session_for("alice") is False
+    ctx.expires_at = time.monotonic() + 60
+    assert manager.has_active_session_for(" ALICE ") is True
+    assert manager.has_active_session_for("bob") is False
+
 
 def test_default_hosting_service_skips_interactive_busy_accounts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -520,9 +590,13 @@ def test_default_hosting_service_skips_interactive_busy_accounts(
     )
     assert service._is_interactive_busy is not None
     assert service._is_interactive_busy("alice") is False
+    assert service._is_interactive_logged_in is not None
+    assert service._is_interactive_logged_in("alice") is True
     ctx.active_task_id = "t1"
     ctx.tasks["t1"] = SimpleNamespace(status="running")
     assert service._is_interactive_busy("alice") is True
+    ctx.expires_at = time.monotonic() - 1
+    assert service._is_interactive_logged_in("alice") is False
 
 
 @pytest.mark.asyncio

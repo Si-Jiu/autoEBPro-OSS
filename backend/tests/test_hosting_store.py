@@ -209,6 +209,7 @@ def test_create_get_finish_run_and_delete_runs(tmp_path: Path):
     assert run.total == 0
     assert run.message == ""
     assert store.get_run("missing") is None
+    assert [r.id for r in store.list_running_runs()] == ["run-1"]
 
     finished = HostedRunRecord(
         id="run-1",
@@ -225,6 +226,7 @@ def test_create_get_finish_run_and_delete_runs(tmp_path: Path):
     store.finish_run(finished)
     loaded = store.get_run("run-1")
     assert loaded == finished
+    assert store.list_running_runs() == []
 
     store.delete_runs("acct-1")
     assert store.get_run("run-1") is None

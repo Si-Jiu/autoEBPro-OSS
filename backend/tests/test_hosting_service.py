@@ -104,6 +104,8 @@ class FakeHostingClient:
         self.submits: list[dict] = []
         self.call_count = 0
         self.closed = False
+        self.logged_out = False
+        self.logout_error: BaseException | None = None
         self.export_error: BaseException | None = None
         self.exported_programmes: list[ProgrammeInfo | None] = []
         self.active_level_id: str | None = None
@@ -185,6 +187,11 @@ class FakeHostingClient:
         return portal_state(
             refresh_token=self.refresh_token, user_id=user_id, programme=programme
         )
+
+    async def logout(self) -> None:
+        if self.logout_error is not None:
+            raise self.logout_error
+        self.logged_out = True
 
     async def aclose(self) -> None:
         self.closed = True
@@ -719,6 +726,167 @@ async def test_token_rotation_from_interactive_session_syncs_stored_credential(
 
 
 @pytest.mark.asyncio
+async def test_token_listener_stays_live_after_hosted_round_rotates_credential(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    round_clients: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient(refresh_token="rt-round-old")
+        client.rotate_refresh_to = "rt-rotated"
+        round_clients.append(client)
+        return client
+
+    service = make_service(store, factory)
+    interactive = FakeHostingClient(refresh_token="rt-interactive-old")
+    ctx = make_ctx(interactive)
+
+    await service.update_hosting(
+        ctx, HostingUpdateRequest(enabled=True, score_min=70, score_max=90)
+    )
+    assert interactive.token_listener is not None
+    before = store.get_account("alice")
+    assert before is not None
+    assert (
+        store.decrypt_json(before.credential_ciphertext)["refresh_token"]
+        == "rt-interactive-old"
+    )
+
+    run = await service.run_account("alice")
+    assert run is not None
+    assert run.status == "completed"
+    assert round_clients[0].closed is True
+    rotated = store.get_account("alice")
+    assert rotated is not None
+    assert (
+        store.decrypt_json(rotated.credential_ciphertext)["refresh_token"]
+        == "rt-rotated"
+    )
+    assert rotated.credential_ciphertext != before.credential_ciphertext
+
+    # The interactive listener must remain bound to the rotated ciphertext.
+    interactive.refresh_token = "rt-interactive-new"
+    interactive.token_listener()
+    record = store.get_account("alice")
+    assert record is not None
+    assert (
+        store.decrypt_json(record.credential_ciphertext)["refresh_token"]
+        == "rt-interactive-new"
+    )
+
+    # A listener bound to an older login epoch stays inert after a new login.
+    old_listener = interactive.token_listener
+    await service.on_login(make_ctx(FakeHostingClient(refresh_token="rt-other")))
+    interactive.refresh_token = "rt-stale-write"
+    old_listener()
+    record = store.get_account("alice")
+    assert record is not None
+    assert (
+        store.decrypt_json(record.credential_ciphertext)["refresh_token"]
+        == "rt-other"
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_logs_out_upstream_when_no_interactive_session(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store)
+    created: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient()
+        created.append(client)
+        return client
+
+    service = make_service(store, factory)
+    await service.delete_hosting(make_ctx(FakeHostingClient()))
+
+    assert store.get_account("alice") is None
+    assert len(created) == 1
+    assert created[0].logged_out is True
+    assert created[0].closed is True
+    assert created[0].restored_state is not None
+
+
+@pytest.mark.asyncio
+async def test_delete_logs_out_upstream_when_callback_reports_not_logged_in(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store)
+    created: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient()
+        created.append(client)
+        return client
+
+    service = make_service(
+        store, factory, is_interactive_logged_in=lambda key: False
+    )
+    await service.delete_hosting(make_ctx(FakeHostingClient()))
+
+    assert store.get_account("alice") is None
+    assert len(created) == 1
+    assert created[0].logged_out is True
+    assert created[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_delete_skips_upstream_logout_when_interactive_session_exists(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store)
+    created: list[FakeHostingClient] = []
+    seen: list[str] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient()
+        created.append(client)
+        return client
+
+    def logged_in(account_key: str) -> bool:
+        seen.append(account_key)
+        return account_key == "alice"
+
+    service = make_service(store, factory, is_interactive_logged_in=logged_in)
+    await service.delete_hosting(make_ctx(FakeHostingClient(), username="Alice"))
+
+    assert store.get_account("alice") is None
+    assert seen == ["alice"]
+    assert created == []
+
+
+@pytest.mark.asyncio
+async def test_delete_suppresses_upstream_logout_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store)
+    created: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient()
+        client.logout_error = RuntimeError("upstream down")
+        created.append(client)
+        return client
+
+    service = make_service(store, factory)
+    with caplog.at_level(logging.WARNING, logger="app.hosting_service"):
+        await service.delete_hosting(make_ctx(FakeHostingClient()))
+
+    assert store.get_account("alice") is None
+    assert len(created) == 1
+    assert created[0].logged_out is False
+    assert created[0].closed is True
+    assert "Hosting upstream logout failed" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_run_now_conflicts_and_delete_cancels_active_round(
     tmp_path: Path,
 ) -> None:
@@ -893,6 +1061,41 @@ async def test_start_reconciles_interrupted_run_and_reschedules(tmp_path: Path) 
     finally:
         await service.shutdown()
     assert service._scheduler_task is None
+
+
+@pytest.mark.asyncio
+async def test_start_marks_orphan_running_runs_failed(tmp_path: Path) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    account = seed_account(
+        store,
+        "orphan",
+        account_id="acct-orphan",
+        next_run_at="2026-01-20T00:00:00+00:00",
+    )
+    store.create_run(
+        HostedRunRecord(
+            id="run-orphan",
+            account_id=account.id,
+            started_at="2026-01-01T09:00:00+00:00",
+            status="running",
+            message="",
+        )
+    )
+
+    service = make_service(store, lambda: FakeHostingClient())
+    await service.start()
+    try:
+        run = store.get_run("run-orphan")
+        assert run is not None
+        assert run.status == "failed"
+        assert run.message == "服务重启中断"
+        assert run.finished_at is not None
+        assert store.list_running_runs() == []
+        record = store.get_account("orphan")
+        assert record is not None
+        assert record.running_run_id is None
+    finally:
+        await service.shutdown()
 
 
 @pytest.mark.asyncio

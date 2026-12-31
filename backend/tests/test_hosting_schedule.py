@@ -29,3 +29,20 @@ def test_invalid_cron_or_timezone_rejected():
 def test_iso_round_trip():
     value = "2027-01-02T16:00:00+00:00"
     assert to_iso(from_iso(value)) == value
+
+
+def test_schedule_across_dst_transition_in_new_york():
+    # US DST starts 2026-03-08 02:00 local (EST -> EDT). Sunday midnight
+    # remains 00:00 local; its UTC instant shifts by one hour afterwards.
+    before = next_occurrence(
+        "0 0 * * 0",
+        "America/New_York",
+        datetime(2026, 3, 2, 12, 0, tzinfo=timezone.utc),
+    )
+    assert to_iso(before) == "2026-03-08T05:00:00+00:00"
+    after = next_occurrence(
+        "0 0 * * 0",
+        "America/New_York",
+        datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc),
+    )
+    assert to_iso(after) == "2026-03-15T04:00:00+00:00"
