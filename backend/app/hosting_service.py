@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timezone
+import logging
 import random
 from typing import Any, Callable
 import uuid
@@ -33,6 +34,8 @@ from .models import (
 )
 from .session_store import SessionContext
 from .wiseman_client import WisemanClient
+
+logger = logging.getLogger(__name__)
 
 
 def select_hosted_programme(
@@ -96,6 +99,7 @@ class HostingService:
         retry_backoff_sec: float = 2.0,
         max_retries: int = 2,
         now: Callable[[], datetime] | None = None,
+        is_interactive_busy: Callable[[str], bool] | None = None,
     ) -> None:
         self.store = store
         self.client_factory = client_factory
@@ -106,6 +110,7 @@ class HostingService:
         self.delay_range = delay_range
         self.retry_backoff_sec = retry_backoff_sec
         self.max_retries = max(0, int(max_retries))
+        self._is_interactive_busy = is_interactive_busy
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -187,7 +192,7 @@ class HostingService:
             try:
                 await self._tick()
             except Exception:
-                pass
+                logger.exception("Hosting scheduler tick failed")
             try:
                 await asyncio.wait_for(
                     self._wake_event.wait(), timeout=self.scheduler_interval
@@ -219,6 +224,14 @@ class HostingService:
             key = record.account_key
             if key in self._tasks and not self._tasks[key].done():
                 continue
+            if self._is_interactive_busy is not None:
+                try:
+                    busy = bool(self._is_interactive_busy(key))
+                except Exception:
+                    logger.exception("Hosting interactive busy check failed")
+                    busy = True
+                if busy:
+                    continue
             task = asyncio.create_task(self.run_account(key))
             self._tasks[key] = task
             task.add_done_callback(
@@ -240,11 +253,27 @@ class HostingService:
     # ------------------------------------------------------------------
     # Interactive session integration
     # ------------------------------------------------------------------
-    def _bind_session(self, ctx: SessionContext, account_key: str) -> None:
+    def _bind_session(
+        self,
+        ctx: SessionContext,
+        account_key: str,
+        expected_ciphertext: str | None = None,
+    ) -> None:
         ctx.lock = self.lock_for(account_key)
+        if expected_ciphertext is None:
+            existing = self.store.get_account(account_key)
+            expected_ciphertext = (
+                existing.credential_ciphertext if existing is not None else None
+            )
+        expected = [expected_ciphertext]
 
         def listener() -> None:
             try:
+                record = self.store.get_account(account_key)
+                if record is None:
+                    return
+                if record.credential_ciphertext != expected[0]:
+                    return
                 programme = select_hosted_programme(
                     ctx.programmes, ctx.active_programme_id
                 )
@@ -252,12 +281,10 @@ class HostingService:
                     user_id=ctx.user.id, programme=programme
                 )
                 ciphertext = self.store.encrypt_json(state)
-                record = self.store.get_account(account_key)
-                if record is None:
-                    return
                 record.credential_ciphertext = ciphertext
                 record.updated_at = to_iso(self._now())
                 self.store.save_account(record)
+                expected[0] = ciphertext
             except Exception:
                 return
 
@@ -375,9 +402,16 @@ class HostingService:
             record.updated_at = now_iso
 
         self.store.save_account(record)
-        self._bind_session(ctx, key)
         if not payload.enabled:
             await self._cancel_active(key)
+        latest = self.store.get_account(key)
+        self._bind_session(
+            ctx,
+            key,
+            latest.credential_ciphertext
+            if latest is not None
+            else record.credential_ciphertext,
+        )
         return self.get_hosting(ctx)  # type: ignore[return-value]
 
     async def on_login(self, ctx: SessionContext) -> None:
@@ -405,7 +439,7 @@ class HostingService:
             record.next_run_at = None
         record.updated_at = now_iso
         self.store.save_account(record)
-        self._bind_session(ctx, key)
+        self._bind_session(ctx, key, record.credential_ciphertext)
         if record.enabled and was_reauth:
             self.wake()
 
@@ -491,6 +525,7 @@ class HostingService:
         failed: int,
         skipped: int,
         credential_ciphertext: str | None,
+        credential_snapshot: str,
         now: datetime,
     ) -> HostedRunRecord:
         finished_iso = to_iso(now)
@@ -505,6 +540,9 @@ class HostingService:
 
         record = self.store.get_account(account_key)
         if record is not None:
+            credential_matches = (
+                record.credential_ciphertext == credential_snapshot
+            )
             record.running_run_id = None
             record.last_run_at = finished_iso
             record.last_run_status = status
@@ -513,10 +551,12 @@ class HostingService:
             record.last_run_succeeded = succeeded
             record.last_run_failed = failed
             record.last_run_skipped = skipped
-            if credential_ciphertext is not None:
-                record.credential_ciphertext = credential_ciphertext
-            if status == "needs_reauth":
-                record.reauth_required = True
+            if credential_matches:
+                if credential_ciphertext is not None:
+                    record.credential_ciphertext = credential_ciphertext
+                if status == "needs_reauth":
+                    record.reauth_required = True
+            if record.reauth_required:
                 record.next_run_at = None
             elif record.enabled:
                 record.next_run_at = to_iso(
@@ -565,6 +605,7 @@ class HostingService:
 
         now = self._now()
         started_iso = to_iso(now)
+        credential_snapshot = record.credential_ciphertext
         run = HostedRunRecord(
             id=uuid.uuid4().hex,
             account_id=record.id,
@@ -671,10 +712,14 @@ class HostingService:
                                 continue
                             failed += 1
                             break
+                        except Exception as exc:
+                            failed += 1
+                            unexpected_code = _error_code_value(exc)
+                            break
                         else:
                             succeeded += 1
                             break
-                    if abort_reason is not None:
+                    if abort_reason is not None or unexpected_code is not None:
                         break
             except WisemanError as exc:
                 reason = _abort_reason_for_code(exc.code)
@@ -705,6 +750,7 @@ class HostingService:
                 failed=failed,
                 skipped=skipped,
                 credential_ciphertext=credential_ciphertext,
+                credential_snapshot=credential_snapshot,
                 now=self._now(),
             )
         except asyncio.CancelledError:
@@ -723,6 +769,7 @@ class HostingService:
                     failed=failed,
                     skipped=skipped,
                     credential_ciphertext=credential_ciphertext,
+                    credential_snapshot=credential_snapshot,
                     now=self._now(),
                 )
             raise

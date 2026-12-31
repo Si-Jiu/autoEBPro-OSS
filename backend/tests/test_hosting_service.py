@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
+import logging
 import time
 from pathlib import Path
 
@@ -924,3 +925,247 @@ async def test_legacy_round_skips_refresh_and_launch(tmp_path: Path) -> None:
     assert clients[0].launch_calls == []
     assert len(clients[0].submits) == 1
     assert clients[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_relogin_during_active_round_retains_new_credential_and_no_reauth(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store, credential_state=portal_state(refresh_token="rt-old"))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(client, call_index, lesson_id, level_id):
+        started.set()
+        await release.wait()
+        return WisemanError(ErrorCode.SESSION_EXPIRED, "expired", 401)
+
+    round_clients: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient(
+            lessons_by_level={"lvl3": [lesson("l1", "lvl3")]},
+            on_submit=handler,
+        )
+        round_clients.append(client)
+        return client
+
+    service = make_service(store, factory)
+    run_task = asyncio.create_task(service.run_account("alice"))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    login_ctx = make_ctx(
+        FakeHostingClient(refresh_token="rt-new-login"), username="alice"
+    )
+    await service.on_login(login_ctx)
+    relogged = store.get_account("alice")
+    assert relogged is not None
+    assert (
+        store.decrypt_json(relogged.credential_ciphertext)["refresh_token"]
+        == "rt-new-login"
+    )
+
+    release.set()
+    run = await run_task
+    assert run is not None
+    assert run.status == "needs_reauth"
+    assert round_clients[0].closed is True
+
+    record = store.get_account("alice")
+    assert record is not None
+    assert (
+        store.decrypt_json(record.credential_ciphertext)["refresh_token"]
+        == "rt-new-login"
+    )
+    assert record.reauth_required is False
+    assert record.next_run_at == to_iso(
+        next_occurrence(service.schedule, service.timezone, FIXED_NOW)
+    )
+    assert record.last_run_status == "needs_reauth"
+    assert record.last_run_total == 1
+    assert record.last_run_failed == 1
+
+    view = service.get_hosting(make_ctx(FakeHostingClient(), username="alice"))
+    assert view is not None
+    assert view.status == "idle"
+    assert view.reauth_required is False
+
+
+@pytest.mark.asyncio
+async def test_stale_listener_callback_does_not_overwrite_newer_credential(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    service = make_service(store, lambda: FakeHostingClient())
+    old_client = FakeHostingClient(refresh_token="rt-old")
+    old_ctx = make_ctx(old_client)
+    await service.update_hosting(
+        old_ctx, HostingUpdateRequest(enabled=True, score_min=70, score_max=90)
+    )
+    old_listener = old_client.token_listener
+    assert old_listener is not None
+
+    new_client = FakeHostingClient(refresh_token="rt-login-new")
+    new_ctx = make_ctx(new_client, username="alice")
+    await service.on_login(new_ctx)
+
+    old_client.refresh_token = "rt-stale"
+    old_listener()
+    record = store.get_account("alice")
+    assert record is not None
+    assert (
+        store.decrypt_json(record.credential_ciphertext)["refresh_token"]
+        == "rt-login-new"
+    )
+
+    new_client.refresh_token = "rt-refresh-1"
+    assert new_client.token_listener is not None
+    new_client.token_listener()
+    assert (
+        store.decrypt_json(store.get_account("alice").credential_ciphertext)[
+            "refresh_token"
+        ]
+        == "rt-refresh-1"
+    )
+    new_client.refresh_token = "rt-refresh-2"
+    new_client.token_listener()
+    assert (
+        store.decrypt_json(store.get_account("alice").credential_ciphertext)[
+            "refresh_token"
+        ]
+        == "rt-refresh-2"
+    )
+
+    old_listener()
+    assert (
+        store.decrypt_json(store.get_account("alice").credential_ciphertext)[
+            "refresh_token"
+        ]
+        == "rt-refresh-2"
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduler_skips_due_account_while_interactive_busy(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    due_at = to_iso(FIXED_NOW)
+    seed_account(store, next_run_at=due_at)
+    busy = {"alice": True}
+    clients: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient(
+            lessons_by_level={"lvl3": [lesson("l1", "lvl3")]}
+        )
+        clients.append(client)
+        return client
+
+    service = make_service(
+        store,
+        factory,
+        scheduler_interval=0.01,
+        is_interactive_busy=lambda key: busy.get(key, False),
+    )
+    await service.start()
+    try:
+        await asyncio.sleep(0.05)
+        record = store.get_account("alice")
+        assert record is not None
+        assert record.next_run_at == due_at
+        assert record.running_run_id is None
+        assert store.list_runs(record.id) == []
+        assert clients == []
+
+        busy["alice"] = False
+        service.wake()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while loop.time() < deadline:
+            record = store.get_account("alice")
+            if record is not None and record.last_run_status == "completed":
+                break
+            await asyncio.sleep(0.01)
+        record = store.get_account("alice")
+        assert record is not None
+        assert record.last_run_status == "completed"
+        assert record.last_run_succeeded == 1
+        assert record.next_run_at == to_iso(
+            next_occurrence(service.schedule, service.timezone, FIXED_NOW)
+        )
+        assert len(clients) == 1
+    finally:
+        await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_submission_exception_counts_failed_and_aborts(
+    tmp_path: Path,
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    seed_account(store)
+    lessons = {"lvl3": [lesson("l1", "lvl3"), lesson("l2", "lvl3")]}
+
+    def handler(client, call_index, lesson_id, level_id):
+        if call_index == 1:
+            return RuntimeError("boom")
+        return None
+
+    clients: list[FakeHostingClient] = []
+
+    def factory() -> FakeHostingClient:
+        client = FakeHostingClient(lessons_by_level=lessons, on_submit=handler)
+        clients.append(client)
+        return client
+
+    service = make_service(store, factory)
+    run = await service.run_account("alice")
+
+    assert run is not None
+    assert run.status == "failed"
+    assert run.message == "本轮执行异常：RuntimeError"
+    assert run.total == 2
+    assert run.succeeded == 0
+    assert run.failed == 1
+    assert run.skipped == 1
+    assert len(clients[0].submits) == 1
+    assert clients[0].closed is True
+    record = store.get_account("alice")
+    assert record is not None
+    assert record.reauth_required is False
+    assert record.next_run_at == to_iso(
+        next_occurrence(service.schedule, service.timezone, FIXED_NOW)
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduler_logs_tick_exceptions_and_keeps_running(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    calls = {"count": 0}
+    original = store.list_due_accounts
+
+    def flaky(now_iso: str):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("db glitch")
+        return original(now_iso)
+
+    store.list_due_accounts = flaky  # type: ignore[method-assign]
+    service = make_service(
+        store, lambda: FakeHostingClient(), scheduler_interval=0.01
+    )
+    with caplog.at_level(logging.ERROR, logger="app.hosting_service"):
+        await service.start()
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 2.0
+            while loop.time() < deadline and calls["count"] < 2:
+                await asyncio.sleep(0.01)
+            assert calls["count"] >= 2
+            assert "Hosting scheduler tick failed" in caplog.text
+        finally:
+            await service.shutdown()
