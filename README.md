@@ -152,7 +152,7 @@ PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `GET` | `/api/hosting` | 获取当前账号的托管配置与状态（`enabled`、`status`、`score_min`、`score_max`、只读的 `schedule`/`timezone`、`next_run_at`、最近运行汇总与历史）；未开启时返回 `{"hosting": null}` |
 | `PUT` | `/api/hosting` | 提交 `{enabled, score_min, score_max}`（`0 ≤ score_min ≤ score_max ≤ 100`）开启/更新/暂停托管；首次开启会加密保存当前会话凭证，仅修改分数范围不会改变下次执行时间 |
 | `POST` | `/api/hosting/run-now` | 将当前已启用账号的下次执行时间设为当前并唤醒调度器立即补跑一轮；已有运行中轮次返回 `HOSTING_CONFLICT` |
-| `DELETE` | `/api/hosting` | 取消当前账号的托管、删除运行记录并擦除保存的加密凭证 |
+| `DELETE` | `/api/hosting` | 取消当前账号的托管、删除运行记录并擦除保存的加密凭证；若当前账号没有有效的交互式会话，会尽力调用上游登出清理托管会话 |
 
 ### 账号托管说明
 
@@ -161,6 +161,8 @@ PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
 - **不保存密码**：托管仅加密保存登录后的会话凭证（Cookie / Token 状态）；登录密码在登录完成后即丢弃。
 - **`needs_reauth` 恢复**：若托管执行过程中凭证失效（如被登出或过期），账号状态变为 `needs_reauth` 并暂停定时执行；用户重新登录同一账号即可自动刷新保存的凭证并恢复后续计划，也可在面板中重新验证后恢复。
 - **计划时间**：`next_run_at`、`last_run_at` 等时间均为 UTC ISO 格式；实际触发按 `HOSTING_SCHEDULE` + `HOSTING_TIMEZONE` 计算，默认香港时间每周日 00:00。环境变量计划变更后需重启服务生效。
+- **单进程运行**：内存会话、托管调度器与交互式令牌同步监听均保存在单个进程内，托管 SQLite 也按单进程访问设计。请以单进程、单副本方式运行（不要使用多个 uvicorn worker 或多个容器副本共享同一数据库），否则可能出现重复轮次、任务跳过失效与会话/凭证同步不一致。
+- **时区与夏令时**：计划按 `HOSTING_TIMEZONE` 的本地时间计算后再转为 UTC。对于存在夏令时切换的时区，若计划落在跳变/重复时段附近，cron 的下一次触发时刻可能落在跳变后的等价时间或首次出现时刻（默认 `Asia/Hong_Kong` 无夏令时，不受影响）；如使用夏令时时区，建议避开当地时间 01:00–03:00 的切换窗口。
 - **数据安全**：托管数据目录为 `0700`，数据库文件与 `hosting.key` 为 `0600`；删除托管时会清理并擦除对应凭证存储。请同时备份 `/app/data` 中的 `hosting.db`（含 WAL）与 `hosting.key`。
 
 ### 错误码规范
