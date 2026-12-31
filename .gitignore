@@ -1,4 +1,5 @@
 ref_auto_eb_score/
+data/
 .venv/
 **/__pycache__/
 *.pyc

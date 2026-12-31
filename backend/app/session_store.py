@@ -138,6 +138,33 @@ class SessionManager:
         ctx.touch(self._ttl)
         return ctx
 
+    def get_session_optional(self, token: str | None) -> SessionContext | None:
+        if not token:
+            return None
+        ctx = self._sessions.get(token)
+        if ctx is None:
+            return None
+        if ctx.expires_at <= time.monotonic():
+            return None
+        return ctx
+
+    def has_active_task_for(self, username: str) -> bool:
+        key = username.strip().lower()
+        if not key:
+            return False
+        now = time.monotonic()
+        for ctx in list(self._sessions.values()):
+            if ctx.expires_at <= now:
+                continue
+            if ctx.user.username.strip().lower() != key:
+                continue
+            if ctx.active_task_id is None:
+                continue
+            task = ctx.tasks.get(ctx.active_task_id)
+            if task is not None and task.status in ("queued", "running"):
+                return True
+        return False
+
     async def destroy_session(
         self, token: str, *, call_upstream_logout: bool = True
     ) -> bool:
