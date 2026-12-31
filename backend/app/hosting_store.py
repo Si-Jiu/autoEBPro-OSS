@@ -10,12 +10,38 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from typing import Any, Iterator
 
 from cryptography.fernet import Fernet
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_READ_ONLY_PROBE = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+_COMPACTION_TIMEOUT_SECONDS = 5.0
+_COMPACTION_RETRY_SECONDS = 0.05
+_COMPACTION_BUSY_TIMEOUT_MS = 100
+
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_db_path(db_path: Path) -> threading.RLock:
+    key = os.path.normpath(os.path.abspath(os.fspath(db_path)))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
 
 
 def normalize_account_key(username: str) -> str:
@@ -223,26 +249,83 @@ class HostingStore:
         self, db_path: Path | str, *, encryption_key: str | None = None
     ) -> None:
         self._db_path = Path(db_path)
-        self._ensure_data_dir()
-        self._fernet = self._build_fernet(encryption_key)
-        self._ensure_db_file()
-        self._init_schema()
+        self._lock = _lock_for_db_path(self._db_path)
+        with self._lock:
+            self._ensure_data_dir()
+            self._fernet = self._build_fernet(encryption_key)
+            self._ensure_db_file()
+            self._init_schema()
 
     def _ensure_data_dir(self) -> None:
         parent = self._db_path.parent
         missing: list[Path] = []
         current = parent
-        while not current.exists() and not current.is_symlink():
-            missing.append(current)
-            if current.parent == current:
-                break
-            current = current.parent
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        while True:
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                missing.append(current)
+                if current.parent == current:
+                    break
+                current = current.parent
+                continue
+            except OSError as exc:
+                raise ValueError(
+                    f"Unable to inspect hosting data directory: {current}"
+                ) from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(
+                    f"Hosting data directory must not be a symlink: {current}"
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(
+                    f"Hosting data directory path is not a directory: {current}"
+                )
+            break
+
         for directory in reversed(missing):
             try:
+                os.mkdir(directory, 0o700)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise ValueError(
+                    f"Unable to create hosting data directory: {directory}"
+                ) from exc
+            try:
                 os.chmod(directory, 0o700)
-            except OSError:
-                pass
+            except OSError as exc:
+                raise ValueError(
+                    f"Unable to restrict hosting data directory permissions: "
+                    f"{directory}"
+                ) from exc
+
+        flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+        try:
+            dir_fd = os.open(parent, flags)
+        except OSError as exc:
+            raise ValueError(f"Unsafe hosting data directory: {parent}") from exc
+        try:
+            info = os.fstat(dir_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(
+                    f"Hosting data directory path is not a directory: {parent}"
+                )
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+                raise ValueError(
+                    "Hosting data directory is not owned by the current user: "
+                    f"{parent}"
+                )
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                try:
+                    os.fchmod(dir_fd, 0o700)
+                except OSError as exc:
+                    raise ValueError(
+                        "Unable to restrict hosting data directory permissions: "
+                        f"{parent}"
+                    ) from exc
+        finally:
+            os.close(dir_fd)
 
     def _key_path(self) -> Path:
         return self._db_path.parent / "hosting.key"
@@ -256,7 +339,17 @@ class HostingStore:
 
     def _read_key_file(self, key_path: Path) -> Fernet:
         try:
-            fd = os.open(key_path, os.O_RDONLY | _O_NOFOLLOW)
+            link_info = os.lstat(key_path)
+        except OSError as exc:
+            raise ValueError(
+                f"Unsafe or unreadable hosting encryption key file: {key_path}"
+            ) from exc
+        if stat.S_ISLNK(link_info.st_mode) or not stat.S_ISREG(link_info.st_mode):
+            raise ValueError(
+                f"Hosting encryption key path is not a regular file: {key_path}"
+            )
+        try:
+            fd = os.open(key_path, _READ_ONLY_PROBE)
         except OSError as exc:
             raise ValueError(
                 f"Unsafe or unreadable hosting encryption key file: {key_path}"
@@ -273,13 +366,11 @@ class HostingStore:
                     f"{key_path}"
                 )
             if info.st_mode & 0o077:
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError as exc:
-                    raise ValueError(
-                        "Unable to restrict hosting encryption key permissions: "
-                        f"{key_path}"
-                    ) from exc
+                raise ValueError(
+                    "Hosting encryption key file has insecure permissions "
+                    "(group/other access); the key may be compromised. Rotate "
+                    f"hosting.key and re-enroll hosted accounts: {key_path}"
+                )
             chunks: list[bytes] = []
             while True:
                 chunk = os.read(fd, 4096)
@@ -306,7 +397,11 @@ class HostingStore:
         try:
             fd = os.open(
                 tmp_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | _O_NOFOLLOW
+                | _O_CLOEXEC,
                 0o600,
             )
         except OSError as exc:
@@ -346,131 +441,216 @@ class HostingStore:
                 raise ValueError("Invalid hosting encryption key") from exc
 
         key_path = self._key_path()
-        if not os.path.lexists(key_path):
+        try:
+            os.lstat(key_path)
+        except FileNotFoundError:
             created_key = self._create_key_file(key_path)
             if created_key is not None:
                 return Fernet(created_key)
+        except OSError as exc:
+            raise ValueError(
+                f"Unable to inspect hosting encryption key file: {key_path}"
+            ) from exc
         return self._read_key_file(key_path)
 
     def _ensure_db_file(self) -> None:
         try:
             fd = os.open(
                 self._db_path,
-                os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_EXCL
+                | _O_NOFOLLOW
+                | _O_CLOEXEC,
                 0o600,
             )
         except FileExistsError:
-            pass
+            self._validate_db_file()
+            return
         except OSError as exc:
             raise ValueError(
                 f"Unable to create hosting database file: {self._db_path}"
             ) from exc
-        else:
+        try:
             try:
                 os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-            return
+            except OSError as exc:
+                raise ValueError(
+                    f"Unable to restrict hosting database permissions: "
+                    f"{self._db_path}"
+                ) from exc
+        finally:
+            os.close(fd)
+
+    def _restrict_regular_owned_file(self, path: Path, label: str) -> None:
+        try:
+            link_info = os.lstat(path)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"Unable to inspect {label} file: {path}") from exc
+        if stat.S_ISLNK(link_info.st_mode) or not stat.S_ISREG(link_info.st_mode):
+            raise ValueError(f"{label} path is not a regular file: {path}")
+        if hasattr(os, "geteuid") and link_info.st_uid != os.geteuid():
+            raise ValueError(
+                f"{label} file is not owned by the current user: {path}"
+            )
 
         try:
-            fd = os.open(self._db_path, os.O_RDONLY | _O_NOFOLLOW)
+            fd = os.open(path, _READ_ONLY_PROBE)
+        except FileNotFoundError:
+            raise
         except OSError as exc:
-            raise ValueError(
-                f"Unsafe hosting database file: {self._db_path}"
-            ) from exc
+            raise ValueError(f"Unsafe or unreadable {label} file: {path}") from exc
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{label} path is not a regular file: {path}")
+            if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
                 raise ValueError(
-                    f"Hosting database path is not a regular file: {self._db_path}"
+                    f"{label} file is not owned by the current user: {path}"
                 )
             if stat.S_IMODE(info.st_mode) != 0o600:
                 try:
                     os.fchmod(fd, 0o600)
                 except OSError as exc:
                     raise ValueError(
-                        f"Unable to restrict hosting database permissions: "
-                        f"{self._db_path}"
+                        f"Unable to restrict {label} permissions: {path}"
                     ) from exc
         finally:
             os.close(fd)
 
-    @staticmethod
-    def _restrict_file(path: Path) -> None:
+    def _validate_db_file(self) -> None:
         try:
-            fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-        except OSError:
-            return
-        try:
-            info = os.fstat(fd)
-            if stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) != 0o600:
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
+            self._restrict_regular_owned_file(
+                self._db_path, "Hosting database"
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"Hosting database file is missing: {self._db_path}"
+            ) from exc
 
     def _restrict_db_files(self) -> None:
+        self._validate_db_file()
         base = str(self._db_path)
-        for path in (base, base + "-wal", base + "-shm"):
-            self._restrict_file(Path(path))
+        for suffix, label in (
+            ("-wal", "Hosting WAL"),
+            ("-shm", "Hosting shared-memory"),
+        ):
+            try:
+                self._restrict_regular_owned_file(
+                    Path(base + suffix), label
+                )
+            except FileNotFoundError:
+                continue
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA secure_delete = ON")
+        with self._lock:
+            self._validate_db_file()
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
             try:
-                yield conn
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA secure_delete = ON")
+                try:
+                    yield conn
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                finally:
+                    self._restrict_db_files()
             finally:
-                self._restrict_db_files()
-        finally:
-            conn.close()
+                conn.close()
 
     def _init_schema(self) -> None:
         deadline = time.monotonic() + 5.0
-        while True:
-            conn = sqlite3.connect(self._db_path, timeout=5.0)
-            try:
-                conn.execute("PRAGMA busy_timeout = 5000")
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA secure_delete = ON")
-                conn.execute("PRAGMA foreign_keys = ON")
-                conn.executescript(_SCHEMA)
-                conn.commit()
-                self._restrict_db_files()
-                break
-            except sqlite3.OperationalError as exc:
-                message = str(exc).lower()
-                if (
-                    "locked" not in message and "busy" not in message
-                ) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
-            finally:
-                conn.close()
-        self._restrict_db_files()
+        with self._lock:
+            while True:
+                self._validate_db_file()
+                conn = sqlite3.connect(self._db_path, timeout=5.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout = 5000")
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute("PRAGMA secure_delete = ON")
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    conn.executescript(_SCHEMA)
+                    conn.commit()
+                    self._restrict_db_files()
+                    break
+                except sqlite3.Error as exc:
+                    if not _is_busy_error(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+                finally:
+                    conn.close()
+            self._restrict_db_files()
 
     def _compact_after_delete(self) -> None:
-        conn = sqlite3.connect(self._db_path, timeout=5.0)
-        try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA secure_delete = ON")
-            conn.execute("VACUUM")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.commit()
+        with self._lock:
+            deadline = time.monotonic() + _COMPACTION_TIMEOUT_SECONDS
+            vacuum_done = False
+            last_problem = "unknown error"
+            while True:
+                self._validate_db_file()
+                checkpoint_busy = True
+                fatal_error: sqlite3.Error | None = None
+                conn = sqlite3.connect(self._db_path, timeout=0.2)
+                try:
+                    conn.execute(
+                        f"PRAGMA busy_timeout = {_COMPACTION_BUSY_TIMEOUT_MS}"
+                    )
+                    conn.execute("PRAGMA secure_delete = ON")
+                    if not vacuum_done:
+                        try:
+                            conn.execute("VACUUM")
+                            vacuum_done = True
+                        except sqlite3.Error as exc:
+                            if _is_busy_error(exc):
+                                last_problem = f"VACUUM failed: {exc}"
+                            else:
+                                fatal_error = exc
+                    # Always attempt the checkpoint, even if VACUUM failed.
+                    try:
+                        row = conn.execute(
+                            "PRAGMA wal_checkpoint(TRUNCATE)"
+                        ).fetchone()
+                        busy = row[0] if row is not None else 1
+                        if busy == 0:
+                            checkpoint_busy = False
+                        else:
+                            last_problem = (
+                                "WAL checkpoint is still busy; a reader may hold "
+                                "an open snapshot"
+                            )
+                    except sqlite3.Error as exc:
+                        if not _is_busy_error(exc):
+                            fatal_error = fatal_error or exc
+                        last_problem = f"WAL checkpoint failed: {exc}"
+                    conn.commit()
+                    self._restrict_db_files()
+                except sqlite3.Error as exc:
+                    if not _is_busy_error(exc):
+                        fatal_error = fatal_error or exc
+                    last_problem = str(exc)
+                finally:
+                    conn.close()
+
+                if fatal_error is not None:
+                    raise fatal_error
+                if vacuum_done and not checkpoint_busy:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Hosting account was deleted but credential erasure did "
+                        f"not complete within {_COMPACTION_TIMEOUT_SECONDS:.1f}s: "
+                        f"{last_problem}. Ensure no readers hold the database open "
+                        "and run VACUUM manually."
+                    )
+                time.sleep(_COMPACTION_RETRY_SECONDS)
             self._restrict_db_files()
-        finally:
-            conn.close()
-        self._restrict_db_files()
 
     def encrypt_json(self, payload: dict[str, Any]) -> str:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -547,20 +727,28 @@ class HostingStore:
                 )
 
     def delete_account(self, account_key: str) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id FROM hosted_accounts WHERE account_key = ?",
-                (account_key,),
-            ).fetchone()
-            if row is None:
-                return False
-            conn.execute(
-                "DELETE FROM hosted_runs WHERE account_id = ?", (row["id"],)
-            )
-            conn.execute(
-                "DELETE FROM hosted_accounts WHERE id = ?", (row["id"],)
-            )
-        self._compact_after_delete()
+        """Delete an account and its runs, then erase credential data at rest.
+
+        Raises RuntimeError if the post-delete VACUUM/WAL truncation cannot
+        complete within the bounded retry window (for example, because a
+        reader holds a snapshot), rather than silently leaving ciphertext on
+        disk.
+        """
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT id FROM hosted_accounts WHERE account_key = ?",
+                    (account_key,),
+                ).fetchone()
+                if row is None:
+                    return False
+                conn.execute(
+                    "DELETE FROM hosted_runs WHERE account_id = ?", (row["id"],)
+                )
+                conn.execute(
+                    "DELETE FROM hosted_accounts WHERE id = ?", (row["id"],)
+                )
+            self._compact_after_delete()
         return True
 
     def create_run(self, run: HostedRunRecord) -> None:

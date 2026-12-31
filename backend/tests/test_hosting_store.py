@@ -3,6 +3,7 @@ import os
 import sqlite3
 import stat
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -260,15 +261,22 @@ def test_update_existing_account_preserves_id_and_created_at(tmp_path: Path):
     assert len(store.list_accounts()) == 1
 
 
-def test_existing_weak_key_file_tightened_and_unsafe_key_paths_rejected(tmp_path: Path):
+def test_existing_loose_key_file_rejected_and_unsafe_key_paths_rejected(
+    tmp_path: Path,
+):
     data_dir = tmp_path / "weak"
     data_dir.mkdir(mode=0o700)
     key_path = data_dir / "hosting.key"
-    key_path.write_bytes(Fernet.generate_key())
-    os.chmod(key_path, 0o644)
+    key = Fernet.generate_key()
+    key_path.write_bytes(key)
+    for weak_mode in (0o640, 0o604, 0o644):
+        os.chmod(key_path, weak_mode)
+        with pytest.raises(ValueError, match="insecure permissions"):
+            HostingStore(data_dir / "hosting.db")
+        assert stat.S_IMODE(os.stat(key_path).st_mode) == weak_mode
 
+    os.chmod(key_path, 0o600)
     store = HostingStore(data_dir / "hosting.db")
-    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
     token = store.encrypt_json({"refresh_token": "secret-rt"})
     assert HostingStore(data_dir / "hosting.db").decrypt_json(token) == {
         "refresh_token": "secret-rt"
@@ -374,3 +382,176 @@ def test_concurrent_initialization_converges_on_one_key(tmp_path: Path):
     assert not [
         path for path in db_path.parent.iterdir() if path.name.endswith(".tmp")
     ]
+
+
+def test_preexisting_data_dir_tightened_and_unsafe_dirs_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    base = tmp_path / "base"
+    base.mkdir()
+    os.chmod(base, 0o755)
+    data_dir = base / "pre"
+    data_dir.mkdir()
+    os.chmod(data_dir, 0o755)
+
+    HostingStore(data_dir / "hosting.db")
+    assert stat.S_IMODE(os.stat(data_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(base).st_mode) == 0o755
+
+    nested = base / "a" / "b"
+    HostingStore(nested / "hosting.db")
+    assert stat.S_IMODE(os.stat(base / "a").st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(nested).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(base).st_mode) == 0o755
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        HostingStore(link / "hosting.db")
+
+    file_parent = tmp_path / "notadir"
+    file_parent.write_text("x")
+    with pytest.raises(ValueError):
+        HostingStore(file_parent / "hosting.db")
+
+    other_dir = tmp_path / "other-owned"
+    other_dir.mkdir()
+    real_geteuid = os.geteuid
+    monkeypatch.setattr(os, "geteuid", lambda: real_geteuid() + 1)
+    with pytest.raises(ValueError, match="owned"):
+        HostingStore(other_dir / "hosting.db")
+
+
+def test_symlink_db_path_rejected(tmp_path: Path):
+    target = tmp_path / "target.db"
+    target.write_bytes(b"")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o700)
+    link = data_dir / "hosting.db"
+    link.symlink_to(target)
+    with pytest.raises(ValueError, match="not a regular file"):
+        HostingStore(link)
+
+
+def test_delete_account_retries_through_concurrent_reader_and_erases(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "hosting.db"
+    store = HostingStore(db_path)
+    ciphertext = store.encrypt_json({"refresh_token": "secret-rt"})
+    marker = "CONCURRENT-DELETE-MARKER-98765"
+    store.save_account(_account("alice", credential_ciphertext=ciphertext))
+    store.save_account(_account("bob", credential_ciphertext=marker))
+
+    snapshot_ready = threading.Event()
+
+    def hold_reader() -> None:
+        reader = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM hosted_accounts").fetchone()
+            snapshot_ready.set()
+            time.sleep(0.3)
+            reader.commit()
+        finally:
+            reader.close()
+
+    thread = threading.Thread(target=hold_reader)
+    thread.start()
+    assert snapshot_ready.wait(2.0)
+    started = time.monotonic()
+    try:
+        assert store.delete_account("alice") is True
+    finally:
+        thread.join()
+    assert time.monotonic() - started >= 0.2
+    assert store.delete_account("bob") is True
+
+    raw = _raw_db_bytes(db_path)
+    assert ciphertext.encode() not in raw
+    assert marker.encode() not in raw
+    assert b"secret-rt" not in raw
+
+
+def test_delete_account_raises_when_erasure_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.hosting_store as hosting_store_module
+
+    monkeypatch.setattr(hosting_store_module, "_COMPACTION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(hosting_store_module, "_COMPACTION_RETRY_SECONDS", 0.02)
+
+    db_path = tmp_path / "hosting.db"
+    store = HostingStore(db_path)
+    store.save_account(
+        _account("alice", credential_ciphertext="STUBBORN-DELETE-MARKER")
+    )
+
+    snapshot_ready = threading.Event()
+    release_reader = threading.Event()
+
+    def hold_reader() -> None:
+        reader = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM hosted_accounts").fetchone()
+            snapshot_ready.set()
+            release_reader.wait(5.0)
+            reader.commit()
+        finally:
+            reader.close()
+
+    thread = threading.Thread(target=hold_reader)
+    thread.start()
+    assert snapshot_ready.wait(2.0)
+    try:
+        with pytest.raises(RuntimeError, match="did not complete"):
+            store.delete_account("alice")
+    finally:
+        release_reader.set()
+        thread.join()
+    assert store.get_account("alice") is None
+
+
+def test_same_process_store_readers_do_not_block_erasure(tmp_path: Path):
+    db_path = tmp_path / "hosting.db"
+    store = HostingStore(db_path)
+    marker = "SAME-PROCESS-READER-DELETE-MARKER"
+    store.save_account(_account("alice", credential_ciphertext=marker))
+    reader_store = HostingStore(db_path)
+    stop = threading.Event()
+
+    def reader_loop() -> None:
+        while not stop.is_set():
+            reader_store.list_accounts()
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=reader_loop)
+    thread.start()
+    try:
+        assert store.delete_account("alice") is True
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    assert marker.encode() not in _raw_db_bytes(db_path)
+
+
+def test_unsafe_sidecar_files_rejected(tmp_path: Path):
+    db_path = tmp_path / "hosting.db"
+    store = HostingStore(db_path)
+    target = tmp_path / "target"
+    target.write_text("")
+    os.chmod(target, 0o600)
+
+    wal_path = Path(str(db_path) + "-wal")
+    wal_path.symlink_to(target)
+    with pytest.raises(ValueError, match="WAL"):
+        store._restrict_db_files()
+    wal_path.unlink()
+
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(wal_path)
+        with pytest.raises(ValueError, match="WAL"):
+            store._restrict_db_files()
