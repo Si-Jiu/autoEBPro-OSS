@@ -7,7 +7,7 @@ import pytest
 
 from app.errors import ErrorCode, WisemanError
 from app.models import ProgrammeInfo
-from app.wiseman_client import WisemanClient
+from app.wiseman_client import DEFAULT_LMS_BASE, PORTAL_BASE, WisemanClient
 
 LEVELS_HTML = """
 <a class="level-option" data-active="true" href="/lms/user/secure/course/eb/select_level/selectDashboard.do?id=lvl3">
@@ -415,3 +415,218 @@ def test_restore_session_state_rejects_invalid_state() -> None:
         client.restore_session_state({})
     with pytest.raises(ValueError):
         client.restore_session_state({"version": 2, "is_legacy": False})
+
+
+def _portal_session_state(**overrides) -> dict:
+    state = {
+        "version": 1,
+        "is_legacy": False,
+        "refresh_token": "rt-1",
+        "portal_base": "https://portal.wiseman.com.hk",
+        "lms_base_url": "https://lms1.wiseman.com.hk",
+        "user_id": "u1",
+        "programme": None,
+    }
+    state.update(overrides)
+    return state
+
+
+def _legacy_session_state(cookies=None, **overrides) -> dict:
+    if cookies is None:
+        cookies = [
+            {
+                "name": "JSESSIONID",
+                "value": "cookie-1",
+                "domain": "2021-lms1.wiseman.com.hk",
+                "path": "/lms",
+                "secure": False,
+            }
+        ]
+    state = {
+        "version": 1,
+        "is_legacy": True,
+        "cookies": cookies,
+        "portal_base": "https://portal.wiseman.com.hk",
+        "lms_base_url": "https://2021-lms1.wiseman.com.hk",
+        "user_id": "",
+        "programme": None,
+    }
+    state.update(overrides)
+    return state
+
+
+def _new_client() -> WisemanClient:
+    return WisemanClient(
+        http_client=httpx.AsyncClient(cookies=httpx.Cookies(), follow_redirects=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_url"),
+    [
+        ("portal_base", "http://portal.wiseman.com.hk"),
+        ("lms_base_url", "http://lms1.wiseman.com.hk"),
+        ("portal_base", "ftp://portal.wiseman.com.hk"),
+        ("portal_base", "https://evil.com"),
+        ("lms_base_url", "https://wiseman.com.hk.evil.com"),
+        ("lms_base_url", "https://evilwiseman.com.hk"),
+        ("portal_base", "https://user:pass@portal.wiseman.com.hk"),
+        ("lms_base_url", "https://user@lms1.wiseman.com.hk"),
+        ("lms_base_url", "https://lms1.wiseman.com.hk/extra"),
+        ("portal_base", "https://portal.wiseman.com.hk?x=1"),
+        ("portal_base", "https://portal.wiseman.com.hk#frag"),
+        ("portal_base", "https://.wiseman.com.hk"),
+        ("portal_base", ""),
+        ("lms_base_url", None),
+    ],
+)
+def test_restore_session_state_rejects_invalid_base_urls(
+    field: str, bad_url: object
+) -> None:
+    client = _new_client()
+    state = _portal_session_state()
+    state[field] = bad_url
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client.portal_base == PORTAL_BASE
+    assert client.lms_base_url == DEFAULT_LMS_BASE
+    assert client._refresh_token is None
+
+
+@pytest.mark.parametrize(
+    ("portal_base", "lms_base_url"),
+    [
+        ("https://portal.wiseman.com.hk", "https://lms1.wiseman.com.hk"),
+        ("https://wiseman.com.hk", "https://2021-lms1.wiseman.com.hk"),
+        ("https://PORTAL.WISEMAN.COM.HK", "https://lms2.wiseman.com.hk"),
+    ],
+)
+def test_restore_session_state_accepts_valid_wiseman_https_bases(
+    portal_base: str, lms_base_url: str
+) -> None:
+    client = _new_client()
+    client.restore_session_state(
+        _portal_session_state(portal_base=portal_base, lms_base_url=lms_base_url)
+    )
+    assert client.portal_base == portal_base
+    assert client.lms_base_url == lms_base_url
+    assert client._refresh_token == "rt-1"
+    assert client.is_legacy is False
+
+
+def test_restore_legacy_cookie_preserves_secure_flag() -> None:
+    client = _new_client()
+    client.restore_session_state(
+        _legacy_session_state(
+            cookies=[
+                {
+                    "name": "JSESSIONID",
+                    "value": "abc",
+                    "domain": "2021-lms1.wiseman.com.hk",
+                    "path": "/lms",
+                    "secure": True,
+                }
+            ]
+        )
+    )
+    restored = [c for c in client._http.cookies.jar if c.name == "JSESSIONID"]
+    assert len(restored) == 1
+    assert restored[0].value == "abc"
+    assert restored[0].secure is True
+    assert restored[0].domain == "2021-lms1.wiseman.com.hk"
+    assert restored[0].path == "/lms"
+
+
+@pytest.mark.parametrize(
+    "bad_domain",
+    [
+        "",
+        None,
+        "evil.com",
+        "portal.wiseman.com.hk",
+        "wiseman.com.hk.evil.com",
+        "evilwiseman.com.hk",
+        ".",
+        "lms1.wiseman.com.hk evil.com",
+        "lms1.wiseman.com.hk;evil",
+    ],
+)
+def test_restore_legacy_rejects_invalid_cookie_domains(bad_domain: object) -> None:
+    client = _new_client()
+    client._http.cookies.set(
+        "STALE", "old", domain="2021-lms1.wiseman.com.hk", path="/"
+    )
+    state = _legacy_session_state(
+        cookies=[
+            {
+                "name": "JSESSIONID",
+                "value": "abc",
+                "domain": bad_domain,
+                "path": "/lms",
+                "secure": False,
+            }
+        ]
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert client._http.cookies.get("STALE") == "old"
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "path"),
+    [
+        ("", "abc", "/"),
+        ("bad name", "abc", "/"),
+        ("bad;name", "abc", "/"),
+        ("bad,name", "abc", "/"),
+        ("bad\nname", "abc", "/"),
+        ("abc\n", "abc", "/"),
+        ("JSESSIONID", "bad\r\nvalue", "/"),
+        ("JSESSIONID", "bad;value", "/"),
+        ("JSESSIONID", "bad value", "/"),
+        ("JSESSIONID", "bad,value", "/"),
+        ("JSESSIONID", "abc", "relative"),
+        ("JSESSIONID", "abc", "/bad;path"),
+        (None, "abc", "/"),
+        ("JSESSIONID", None, "/"),
+        ("JSESSIONID", 123, "/"),
+    ],
+)
+def test_restore_legacy_rejects_invalid_cookie_fields(
+    name: object, value: object, path: str
+) -> None:
+    client = _new_client()
+    state = _legacy_session_state(
+        cookies=[
+            {
+                "name": name,
+                "value": value,
+                "domain": "2021-lms1.wiseman.com.hk",
+                "path": path,
+                "secure": False,
+            }
+        ]
+    )
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
+    assert list(client._http.cookies.jar) == []
+
+
+def test_restore_legacy_cookies_clears_stale_cookies() -> None:
+    client = _new_client()
+    client._http.cookies.set(
+        "STALE", "old", domain="2021-lms1.wiseman.com.hk", path="/"
+    )
+    client.restore_session_state(_legacy_session_state())
+    assert client._http.cookies.get("STALE") is None
+    assert client._http.cookies.get("JSESSIONID") == "cookie-1"
+
+
+def test_restore_legacy_rejects_non_dict_cookie_entries_and_missing_list() -> None:
+    client = _new_client()
+    with pytest.raises(ValueError):
+        client.restore_session_state(_legacy_session_state(cookies=["not-a-dict"]))
+    state = _legacy_session_state()
+    del state["cookies"]
+    with pytest.raises(ValueError):
+        client.restore_session_state(state)
