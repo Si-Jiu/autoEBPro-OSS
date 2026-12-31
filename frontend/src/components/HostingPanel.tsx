@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   deleteHosting,
@@ -101,14 +101,25 @@ export function HostingPanel({
   const [scoreMin, setScoreMin] = useState(DEFAULT_SCORE_MIN);
   const [scoreMax, setScoreMax] = useState(DEFAULT_SCORE_MAX);
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const requestIdRef = useRef(0);
   const onSessionExpiredRef = useRef(onSessionExpired);
   onSessionExpiredRef.current = onSessionExpired;
 
-  const applyHosting = (next: HostingAccount | null) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyHosting = useCallback((next: HostingAccount | null) => {
     setHosting(next);
     if (next) {
       setEnabled(next.enabled);
@@ -119,34 +130,57 @@ export function HostingPanel({
       setScoreMin(DEFAULT_SCORE_MIN);
       setScoreMax(DEFAULT_SCORE_MAX);
     }
-  };
+  }, []);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    setNotice(null);
-    getHosting(sessionToken)
-      .then((res) => {
-        if (!active) return;
+  const loadHosting = useCallback(
+    async (options: { initial?: boolean; silent?: boolean } = {}) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      const requestId = requestIdRef.current + 1;
+      requestIdRef.current = requestId;
+      if (options.initial) {
+        setLoading(true);
+        setError(null);
+        setNotice(null);
+      }
+      try {
+        const res = await getHosting(sessionToken);
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
         applyHosting(res.hosting);
-      })
-      .catch((err) => {
-        if (!active) return;
+        setLoaded(true);
+        if (!options.silent) setError(null);
+      } catch (err) {
+        if (!mountedRef.current || requestId !== requestIdRef.current) return;
         if (err instanceof ApiError && err.code === "SESSION_EXPIRED") {
           onSessionExpiredRef.current(formatApiError(err));
           return;
         }
-        setError(formatApiError(err));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionToken]);
+        if (!options.silent) setError(formatApiError(err));
+      } finally {
+        if (requestId === requestIdRef.current) {
+          inFlightRef.current = false;
+          if (mountedRef.current && options.initial) setLoading(false);
+        }
+      }
+    },
+    [sessionToken, applyHosting]
+  );
+
+  useEffect(() => {
+    requestIdRef.current += 1;
+    inFlightRef.current = false;
+    setLoaded(false);
+    void loadHosting({ initial: true });
+  }, [sessionToken, loadHosting]);
+
+  // Light polling while a hosted round is running.
+  useEffect(() => {
+    if (!loaded || hosting?.status !== "running") return;
+    const timer = window.setInterval(() => {
+      void loadHosting({ silent: true });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [loaded, hosting?.status, loadHosting]);
 
   const handleRequestError = (err: unknown) => {
     if (err instanceof ApiError && err.code === "SESSION_EXPIRED") {
@@ -174,6 +208,7 @@ export function HostingPanel({
   };
 
   const submitUpdate = async (nextEnabled: boolean, successNotice: string) => {
+    if (!loaded) return;
     const validationError = validateScores();
     if (validationError) {
       setError(validationError);
@@ -209,6 +244,7 @@ export function HostingPanel({
   };
 
   const handleRunNow = async () => {
+    if (!loaded) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -216,6 +252,9 @@ export function HostingPanel({
       const res = await runHostingNow(sessionToken);
       applyHosting(res.hosting);
       setNotice("已请求立即执行，执行进度将在稍后更新");
+      window.setTimeout(() => {
+        void loadHosting({ silent: true });
+      }, 1200);
     } catch (err) {
       handleRequestError(err);
     } finally {
@@ -224,6 +263,7 @@ export function HostingPanel({
   };
 
   const handleDelete = async () => {
+    if (!loaded) return;
     const confirmed = window.confirm(
       "确定要取消当前账号的托管吗？托管配置与执行历史将被删除。"
     );
@@ -243,7 +283,7 @@ export function HostingPanel({
   };
 
   const running = hosting?.status === "running";
-  const busy = saving || running;
+  const busy = saving || running || !loaded;
   const needsReauth = hosting?.status === "needs_reauth";
 
   return (
@@ -258,9 +298,19 @@ export function HostingPanel({
           />
           <h2 className="font-semibold text-sm tracking-tight m-0">账号托管</h2>
         </div>
-        <span className={`md3-pill ${accountStatusPill(hosting)}`}>
-          {accountStatusLabel(hosting)}
-        </span>
+        <div className="flex items-center gap-2">
+          <mdui-button-icon
+            variant="outlined"
+            aria-label="刷新托管状态"
+            disabled={loading || undefined}
+            onClick={() => void loadHosting({ initial: !loaded })}
+          >
+            <mdui-icon-refresh />
+          </mdui-button-icon>
+          <span className={`md3-pill ${accountStatusPill(hosting)}`}>
+            {accountStatusLabel(hosting)}
+          </span>
+        </div>
       </div>
 
       {loading ? (
@@ -273,11 +323,20 @@ export function HostingPanel({
       ) : (
         <>
           {error && (
-            <div role="alert" className="md3-alert-error">
+            <div role="alert" className="md3-alert-error flex-wrap">
               <mdui-icon-error-outline
                 style={{ fontSize: "1.125rem", flexShrink: 0 }}
               />
-              <span>{error}</span>
+              <span className="flex-1 min-w-[12rem]">{error}</span>
+              {!loaded && (
+                <mdui-button
+                  variant="tonal"
+                  onClick={() => void loadHosting({ initial: true })}
+                >
+                  <mdui-icon-refresh slot="icon" />
+                  重新加载
+                </mdui-button>
+              )}
             </div>
           )}
 
@@ -394,7 +453,7 @@ export function HostingPanel({
 
             <mdui-button
               variant="outlined"
-              disabled={saving || !hosting || undefined}
+              disabled={saving || !loaded || !hosting || undefined}
               onClick={() => void handleDelete()}
               style={
                 {
