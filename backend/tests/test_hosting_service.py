@@ -1169,3 +1169,20 @@ async def test_scheduler_logs_tick_exceptions_and_keeps_running(
             assert "Hosting scheduler tick failed" in caplog.text
         finally:
             await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_default_clock_without_injected_now_uses_utc(tmp_path: Path) -> None:
+    store = HostingStore(tmp_path / "h.db")
+    service = HostingService(
+        store=store,
+        client_factory=lambda: FakeHostingClient(),
+        scheduler_interval=60.0,
+    )
+    now = service._now()
+    assert isinstance(now, datetime)
+    assert now.tzinfo is not None
+    assert now.utcoffset() == timedelta(0)
+
+    await service.start()
+    await service.shutdown()

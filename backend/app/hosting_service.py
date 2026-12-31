@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime, timezone as dt_timezone
 import logging
 import random
 from typing import Any, Callable
@@ -111,7 +111,7 @@ class HostingService:
         self.retry_backoff_sec = retry_backoff_sec
         self.max_retries = max(0, int(max_retries))
         self._is_interactive_busy = is_interactive_busy
-        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._now = now or (lambda: datetime.now(dt_timezone.utc))
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._scheduler_task: asyncio.Task[None] | None = None
