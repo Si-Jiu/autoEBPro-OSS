@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
@@ -74,6 +74,7 @@ class WisemanClient:
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._session_timeout: int | None = None
+        self._token_listener: Callable[[], None] | None = None
 
     @property
     def portal_api(self) -> str:
@@ -81,6 +82,81 @@ class WisemanClient:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    def set_token_listener(self, listener: Callable[[], None] | None) -> None:
+        self._token_listener = listener
+
+    def export_session_state(
+        self, *, user_id: str, programme: ProgrammeInfo | None
+    ) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "version": 1,
+            "is_legacy": self.is_legacy,
+            "portal_base": self.portal_base,
+            "lms_base_url": self.lms_base_url,
+            "user_id": user_id,
+            "programme": programme.model_dump() if programme is not None else None,
+        }
+        if self.is_legacy:
+            state["cookies"] = [
+                {
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain,
+                    "path": cookie.path,
+                    "secure": bool(cookie.secure),
+                }
+                for cookie in self._http.cookies.jar
+            ]
+            return state
+        if not self._refresh_token:
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman session expired; please log in again",
+                http_status=401,
+                retryable=False,
+            )
+        state["refresh_token"] = self._refresh_token
+        return state
+
+    def restore_session_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict) or state.get("version") != 1:
+            raise ValueError("Unsupported or invalid session state")
+
+        portal_base = state.get("portal_base")
+        if isinstance(portal_base, str) and portal_base:
+            self.portal_base = portal_base
+        lms_base_url = state.get("lms_base_url")
+        if isinstance(lms_base_url, str) and lms_base_url:
+            self.lms_base_url = lms_base_url
+
+        self.is_legacy = bool(state.get("is_legacy"))
+        self._access_token = None
+        self._level_activated = False
+        self.active_level_id = None
+
+        if self.is_legacy:
+            self._refresh_token = None
+            cookies = state.get("cookies")
+            if isinstance(cookies, list):
+                for entry in cookies:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = entry.get("name")
+                    value = entry.get("value")
+                    if not name or value is None:
+                        continue
+                    domain = entry.get("domain") or ""
+                    path = entry.get("path") or "/"
+                    self._http.cookies.set(
+                        str(name), str(value), domain=str(domain), path=str(path)
+                    )
+        else:
+            refresh_token = state.get("refresh_token")
+            self._refresh_token = str(refresh_token) if refresh_token else None
+
+    async def refresh_access_token(self) -> None:
+        await self._refresh_access_token()
 
     async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         try:
@@ -194,6 +270,8 @@ class WisemanClient:
         session_timeout = data.get("sessionTimeout")
         if isinstance(session_timeout, int) and session_timeout > 0:
             self._session_timeout = session_timeout
+        if self._token_listener is not None:
+            self._token_listener()
 
     def _check_upstream_status(
         self, resp: httpx.Response, *, on_login: bool = False
