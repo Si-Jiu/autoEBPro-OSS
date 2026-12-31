@@ -17,6 +17,7 @@ import {
 } from "./api";
 import { ExecutionConsole } from "./components/ExecutionConsole";
 import { HeaderBar } from "./components/HeaderBar";
+import { HostingPanel } from "./components/HostingPanel";
 import { LessonFilters, type LessonFilterState } from "./components/LessonFilters";
 import { LessonTable } from "./components/LessonTable";
 import { LoginCard } from "./components/LoginCard";
@@ -86,6 +87,7 @@ export function App() {
   } | null>(null);
   const loginAbortRef = useRef<AbortController | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [view, setView] = useState<"score" | "hosting">("score");
 
   const [user, setUser] = useState<UserInfo | null>(null);
   const [programmes, setProgrammes] = useState<ProgrammeInfo[]>([]);
@@ -118,6 +120,7 @@ export function App() {
     setTask(null);
     setEvents([]);
     setBannerError(null);
+    setView("score");
     if (message) setLoginError(message);
   }, []);
 
@@ -551,7 +554,9 @@ export function App() {
         activeLevelId={activeLevelId}
         loadingLessons={loadingLessons}
         taskRunning={taskRunning}
+        view={view}
         dark={dark}
+        onViewChange={setView}
         onToggleTheme={() => setDark((d) => !d)}
         onProgrammeChange={(pid) => void reloadLessons({ programmeId: pid })}
         onLevelChange={(lid) => void reloadLessons({ levelId: lid })}
@@ -567,42 +572,50 @@ export function App() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-8 space-y-4">
-            <LessonFilters
-              filters={filters}
-              sectionCounts={sectionCounts}
-              filteredSelectableCount={filteredSelectableIds.length}
-              selectedCount={selectedIds.size}
-              disabled={taskRunning}
-              onChange={setFilters}
-              onSelectAllFiltered={handleSelectAllFiltered}
-              onSelectAllIncomplete={handleSelectAllIncomplete}
-              onClearSelection={() => setSelectedIds(new Set())}
-            />
+        {view === "hosting" ? (
+          <HostingPanel
+            sessionToken={sessionToken}
+            onSessionExpired={(message) => clearSessionState(message)}
+            onRelogin={() => clearSessionState("请重新登录以恢复托管")}
+          />
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-8 space-y-4">
+              <LessonFilters
+                filters={filters}
+                sectionCounts={sectionCounts}
+                filteredSelectableCount={filteredSelectableIds.length}
+                selectedCount={selectedIds.size}
+                disabled={taskRunning}
+                onChange={setFilters}
+                onSelectAllFiltered={handleSelectAllFiltered}
+                onSelectAllIncomplete={handleSelectAllIncomplete}
+                onClearSelection={() => setSelectedIds(new Set())}
+              />
 
-            <LessonTable
-              lessons={filteredLessons}
-              selectedIds={selectedIds}
-              taskItemsById={taskItemsById}
-              disabled={taskRunning}
-              onToggleOne={handleToggleOne}
-            />
+              <LessonTable
+                lessons={filteredLessons}
+                selectedIds={selectedIds}
+                taskItemsById={taskItemsById}
+                disabled={taskRunning}
+                onToggleOne={handleToggleOne}
+              />
+            </div>
+
+            <div className="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+              <ScoreConfigPanel
+                config={config}
+                selectedCount={selectedIds.size}
+                running={taskRunning}
+                onChange={setConfig}
+                onStart={() => void handleStartTask()}
+                onCancel={() => void handleCancelTask()}
+              />
+
+              <ExecutionConsole task={task} events={events} />
+            </div>
           </div>
-
-          <div className="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
-            <ScoreConfigPanel
-              config={config}
-              selectedCount={selectedIds.size}
-              running={taskRunning}
-              onChange={setConfig}
-              onStart={() => void handleStartTask()}
-              onCancel={() => void handleCancelTask()}
-            />
-
-            <ExecutionConsole task={task} events={events} />
-          </div>
-        </div>
+        )}
       </main>
     </div>
   );

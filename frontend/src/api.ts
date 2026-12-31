@@ -1,5 +1,7 @@
 import type {
   BrowserStartResponse,
+  HostingStatusResponse,
+  HostingUpdate,
   LessonsResponse,
   LoginResponse,
   SessionStatusResponse,
@@ -32,6 +34,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   TASK_CONFLICT: "当前会话已有正在运行的刷分任务",
   VALIDATION_ERROR: "提交参数不合法，请检查输入",
   NOT_FOUND: "请求的资源或任务不存在",
+  HOSTING_DISABLED: "账号托管当前不可用，请检查服务端配置",
+  HOSTING_CONFLICT: "托管任务正在执行中，请稍后再试",
+  HOSTING_NOT_FOUND: "当前账号尚未开启账号托管",
+  HOSTING_REAUTH_REQUIRED: "登录凭证已失效，请重新登录后恢复托管",
 };
 
 export function formatApiError(err: unknown): string {
@@ -185,6 +191,44 @@ export function cancelScoringTask(
   return requestJson<TaskSummaryResponse>(
     `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
     { method: "POST" },
+    sessionToken
+  );
+}
+
+export function getHosting(sessionToken: string): Promise<HostingStatusResponse> {
+  return requestJson<HostingStatusResponse>(
+    "/api/hosting",
+    { method: "GET" },
+    sessionToken
+  );
+}
+
+export function updateHosting(
+  sessionToken: string,
+  payload: HostingUpdate
+): Promise<HostingStatusResponse> {
+  return requestJson<HostingStatusResponse>(
+    "/api/hosting",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+    sessionToken
+  );
+}
+
+export function runHostingNow(sessionToken: string): Promise<HostingStatusResponse> {
+  return requestJson<HostingStatusResponse>(
+    "/api/hosting/run-now",
+    { method: "POST" },
+    sessionToken
+  );
+}
+
+export function deleteHosting(sessionToken: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(
+    "/api/hosting",
+    { method: "DELETE" },
     sessionToken
   );
 }

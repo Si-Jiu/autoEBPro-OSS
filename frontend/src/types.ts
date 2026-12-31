@@ -129,3 +129,48 @@ export interface TaskSummaryResponse {
   items: TaskItemState[];
   events: TaskEvent[];
 }
+
+export interface HostingRunCounts {
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+}
+
+export interface HostingRun {
+  id: string;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  message: string;
+}
+
+export interface HostingAccount {
+  enabled: boolean;
+  status: "paused" | "needs_reauth" | "running" | "idle";
+  reauth_required: boolean;
+  score_min: number;
+  score_max: number;
+  schedule: string;
+  timezone: string;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_run_status: string;
+  last_run_message: string;
+  last_run_counts: HostingRunCounts | null;
+  runs: HostingRun[];
+}
+
+export interface HostingStatusResponse {
+  hosting: HostingAccount | null;
+}
+
+export interface HostingUpdate {
+  enabled: boolean;
+  score_min: number;
+  score_max: number;
+}

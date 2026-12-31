@@ -1,5 +1,5 @@
 import type { LevelInfo, ProgrammeInfo, UserInfo } from "../types";
-import { MduiSelect } from "./MduiControls";
+import { MduiSegmentedGroup, MduiSelect } from "./MduiControls";
 
 interface HeaderBarProps {
   user: UserInfo;
@@ -9,7 +9,9 @@ interface HeaderBarProps {
   activeLevelId: string | null;
   loadingLessons: boolean;
   taskRunning: boolean;
+  view: "score" | "hosting";
   dark: boolean;
+  onViewChange: (view: "score" | "hosting") => void;
   onToggleTheme: () => void;
   onProgrammeChange: (programmeId: string) => void;
   onLevelChange: (levelId: string) => void;
@@ -25,7 +27,9 @@ export function HeaderBar({
   activeLevelId,
   loadingLessons,
   taskRunning,
+  view,
   dark,
+  onViewChange,
   onToggleTheme,
   onProgrammeChange,
   onLevelChange,
@@ -65,6 +69,16 @@ export function HeaderBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <MduiSegmentedGroup
+            value={view}
+            onChangeValue={(next) =>
+              onViewChange(next === "hosting" ? "hosting" : "score")
+            }
+          >
+            <mdui-segmented-button value="score">手动刷分</mdui-segmented-button>
+            <mdui-segmented-button value="hosting">账号托管</mdui-segmented-button>
+          </MduiSegmentedGroup>
+
           {programmes.length > 1 && (
             <MduiSelect
               ariaLabel="选择课程"
