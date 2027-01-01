@@ -27,9 +27,13 @@ class WisemanError(Exception):
         message: str,
         http_status: int = 400,
         retryable: bool = False,
+        upstream_code: str | None = None,
+        upstream_path: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.http_status = http_status
         self.retryable = retryable
+        self.upstream_code = upstream_code
+        self.upstream_path = upstream_path

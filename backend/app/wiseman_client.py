@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Any
+from typing import Any, Iterable, Mapping
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
-from .browser_login import browser_portal_login
 from .config import settings
 from .errors import ErrorCode, WisemanError
 from .models import LessonItem, LevelInfo, ProgrammeInfo, UserInfo
@@ -153,6 +152,7 @@ class WisemanClient:
                 "Wiseman session expired; please log in again",
                 http_status=401,
                 retryable=False,
+                upstream_path=self._response_path(refresh_resp),
             )
         if refresh_resp.status_code >= 400:
             raise WisemanError(
@@ -160,6 +160,7 @@ class WisemanClient:
                 f"Portal token refresh failed with HTTP {refresh_resp.status_code}",
                 http_status=502,
                 retryable=True,
+                upstream_path=self._response_path(refresh_resp),
             )
         try:
             data = refresh_resp.json()
@@ -169,6 +170,7 @@ class WisemanClient:
                 "Portal token refresh returned non-JSON response",
                 http_status=502,
                 retryable=True,
+                upstream_path=self._response_path(refresh_resp),
             ) from exc
         self._store_tokens(data)
 
@@ -195,15 +197,26 @@ class WisemanClient:
         if isinstance(session_timeout, int) and session_timeout > 0:
             self._session_timeout = session_timeout
 
+    @staticmethod
+    def _response_path(resp: httpx.Response) -> str | None:
+        """Return only the request path (never query string) for diagnostics."""
+
+        request = getattr(resp, "request", None)
+        url = str(request.url) if request is not None else str(resp.url)
+        path = urlparse(url).path
+        return path or None
+
     def _check_upstream_status(
         self, resp: httpx.Response, *, on_login: bool = False
     ) -> None:
+        path = self._response_path(resp)
         if resp.status_code == 429:
             raise WisemanError(
                 ErrorCode.RATE_LIMITED,
                 "Too many requests to Wiseman; please retry later",
                 http_status=429,
                 retryable=True,
+                upstream_path=path,
             )
         if resp.status_code == 401:
             if on_login:
@@ -212,12 +225,14 @@ class WisemanClient:
                     "Invalid username or password",
                     http_status=401,
                     retryable=False,
+                    upstream_path=path,
                 )
             raise WisemanError(
                 ErrorCode.SESSION_EXPIRED,
                 "Wiseman session expired",
                 http_status=401,
                 retryable=False,
+                upstream_path=path,
             )
         if resp.status_code >= 500:
             raise WisemanError(
@@ -225,6 +240,7 @@ class WisemanClient:
                 f"Wiseman server returned HTTP {resp.status_code}",
                 http_status=502,
                 retryable=True,
+                upstream_path=path,
             )
 
     def _ensure_lms_alive(self, resp: httpx.Response) -> None:
@@ -236,6 +252,7 @@ class WisemanClient:
                 "Wiseman LMS session expired; please log in again",
                 http_status=401,
                 retryable=False,
+                upstream_path=self._response_path(resp),
             )
 
     async def get_turnstile_config(self) -> dict[str, Any]:
@@ -279,58 +296,85 @@ class WisemanClient:
         self.is_legacy = False
 
         if not clean_turnstile:
-            body = await browser_portal_login(clean_user, password)
-        else:
-            login_payload = {
-                "username": clean_user,
-                "password": password,
-                "turnstileToken": clean_turnstile,
-            }
-            portal_headers = {
-                "Origin": PORTAL_BASE,
-                "Referer": f"{PORTAL_BASE}/",
-                "Content-Type": "application/json",
-            }
-            resp = await self._request(
-                "POST",
-                f"{self.portal_api}/user/auth/login",
-                json=login_payload,
-                headers=portal_headers,
+            raise WisemanError(
+                ErrorCode.VALIDATION_ERROR,
+                "Turnstile token is required for direct login; use the VNC browser login flow",
+                http_status=400,
             )
-            self._check_upstream_status(resp, on_login=True)
 
-            try:
-                body = resp.json()
-            except ValueError:
-                body = {}
+        login_payload = {
+            "username": clean_user,
+            "password": password,
+            "turnstileToken": clean_turnstile,
+        }
+        portal_headers = {
+            "Origin": PORTAL_BASE,
+            "Referer": f"{PORTAL_BASE}/",
+            "Content-Type": "application/json",
+        }
+        resp = await self._request(
+            "POST",
+            f"{self.portal_api}/user/auth/login",
+            json=login_payload,
+            headers=portal_headers,
+        )
+        self._check_upstream_status(resp, on_login=True)
 
-            if resp.status_code >= 400:
-                err_code = (
-                    body.get("errorCode") if isinstance(body, dict) else None
-                )
-                if err_code == "AUTH_TURNSTILE_FAILED":
-                    raise WisemanError(
-                        ErrorCode.TURNSTILE_FAILED,
-                        "Human verification failed; please try again",
-                        http_status=400,
-                    )
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+
+        if resp.status_code >= 400:
+            err_code = body.get("errorCode") if isinstance(body, dict) else None
+            upstream_code = err_code if isinstance(err_code, str) else None
+            if err_code == "AUTH_TURNSTILE_FAILED":
                 raise WisemanError(
-                    ErrorCode.UPSTREAM_ERROR,
-                    f"Portal login failed with HTTP {resp.status_code}",
-                    http_status=502,
-                    retryable=False,
+                    ErrorCode.TURNSTILE_FAILED,
+                    "Human verification failed; please try again",
+                    http_status=400,
+                    upstream_code=upstream_code,
                 )
+            raise WisemanError(
+                ErrorCode.UPSTREAM_ERROR,
+                f"Portal login failed with HTTP {resp.status_code}",
+                http_status=502,
+                retryable=False,
+                upstream_code=upstream_code,
+            )
 
         if not isinstance(body, dict):
             body = {}
         return await self._finish_portal_login(body, clean_user)
 
+    def _seed_portal_cookies(
+        self, cookies: Iterable[Mapping[str, Any]] | None
+    ) -> None:
+        if not cookies:
+            return
+        for item in cookies:
+            name = str(item.get("name") or "").strip()
+            value = item.get("value")
+            if not name or value is None:
+                continue
+            domain = str(item.get("domain") or "portal.wiseman.com.hk")
+            path = str(item.get("path") or "/")
+            self._http.cookies.set(name, str(value), domain=domain, path=path)
+
     async def login_with_tokens(
-        self, username: str, tokens: dict[str, Any]
+        self,
+        username: str,
+        tokens: dict[str, Any],
+        *,
+        cookies: Iterable[Mapping[str, Any]] | None = None,
     ) -> LoginResult:
         """Finish a Portal login using pre-captured auth tokens (e.g. from VNC login)."""
 
         self.is_legacy = False
+        # Portal's browser client runs in cookie mode; forward the captured
+        # auth cookies alongside the Bearer token so Portal API calls match
+        # the authenticated browser session.
+        self._seed_portal_cookies(cookies)
         return await self._finish_portal_login(tokens, username.strip())
 
     async def _finish_portal_login(

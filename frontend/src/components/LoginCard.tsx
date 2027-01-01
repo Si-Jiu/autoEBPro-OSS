@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { MduiTextField } from "./MduiControls";
 
 interface LoginCardProps {
@@ -19,15 +19,22 @@ export function LoginCard({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+
+  useEffect(() => {
+    if (!loading) submitLockRef.current = false;
+  }, [loading]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (loading || submitLockRef.current) return;
     const u = username.trim();
     if (!u || !password) {
       setLocalError("请输入 Wiseman 账号与密码");
       return;
     }
     setLocalError(null);
+    submitLockRef.current = true;
     onSubmit(u, password);
   };
 
@@ -116,8 +123,9 @@ export function LoginCard({
               style={{ fontSize: "1.05rem", flexShrink: 0, marginTop: "0.1rem" }}
             />
             <span>
-              点击登录后，页面会弹出后端托管的远程浏览器画面（VNC）并自动填入账号密码。
-              请在画面中勾选「Verify you are human」完成人机验证，验证通过后系统会自动完成登录。
+              点击登录后，页面会弹出后端托管的远程浏览器画面（VNC）。常规账号请在画面中
+              手动输入账号密码、完成「Verify you are human」并点击登录，进入 Portal
+              后点击「我已完成登录」。旧版 hkcnp 账号会直接使用上方输入的密码登录。
             </span>
           </div>
 
@@ -130,7 +138,7 @@ export function LoginCard({
               disabled={loading || undefined}
             >
               <mdui-icon-login slot="icon" />
-              {loading ? "请在远程浏览器画面中完成人机验证..." : "登录并加载课程"}
+              {loading ? "请在远程浏览器中手动完成登录..." : "登录并加载课程"}
             </mdui-button>
           </div>
         </form>
@@ -150,8 +158,7 @@ export function LoginCard({
             }}
           />
           <span>
-            账号密码仅在登录瞬间于内存中使用，不会落盘持久化；会话 Cookie
-            保存在独立临时内存容器中，退出或超时后自动销毁。
+            常规账号密码仅在远程浏览器中手动输入，后端不会保存或自动填写；临时浏览器配置目录仅在本次登录期间存在，完成或取消后自动销毁。
           </span>
         </div>
       </mdui-card>

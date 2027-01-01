@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import time
 from typing import Callable
 
 from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket
@@ -12,8 +13,10 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
+from .diagnostics import log_auth_event
 from .errors import ErrorCode, WisemanError
 from .models import (
+    BrowserStartRequest,
     BrowserStartResponse,
     LessonsResponse,
     LoginRequest,
@@ -24,6 +27,7 @@ from .models import (
 )
 from .session_store import SessionContext, SessionManager
 from .task_manager import ScoringTask
+from .token_guard import TurnstileTokenGuard
 from .vnc_login import VncLoginManager
 from .wiseman_client import WisemanClient
 
@@ -38,9 +42,11 @@ def create_app(
     client_factory: Callable[[], WisemanClient] = default_client_factory,
     static_dir: Path | None = None,
     vnc_login_manager: VncLoginManager | None = None,
+    turnstile_guard: TurnstileTokenGuard | None = None,
 ) -> FastAPI:
     manager = session_manager or SessionManager()
     vnc_manager = vnc_login_manager or VncLoginManager()
+    token_guard = turnstile_guard or TurnstileTokenGuard()
     resolved_static = static_dir if static_dir is not None else settings.static_dir
 
     @asynccontextmanager
@@ -115,6 +121,49 @@ def create_app(
 
     @app.post("/api/auth/login", response_model=LoginResponse)
     async def login(payload: LoginRequest) -> LoginResponse:
+        started = time.monotonic()
+        clean_user = payload.username.strip()
+        is_legacy = clean_user.lower().startswith("hkcnp")
+        mode = "legacy_http" if is_legacy else "direct_token"
+        turnstile_raw = (payload.turnstile_token or "").strip()
+        turnstile_error_code = (
+            payload.turnstile_error_code.strip()
+            if payload.turnstile_error_code
+            else None
+        )
+        if turnstile_raw:
+            reserved = await token_guard.reserve(turnstile_raw)
+            if not reserved:
+                log_auth_event(
+                    "login",
+                    mode=mode,
+                    phase="submit_upstream",
+                    outcome="rejected",
+                    elapsed_ms=0,
+                    error_code=ErrorCode.TURNSTILE_FAILED.value,
+                    browser_launch_mode="none",
+                    duplicate_submission=True,
+                    turnstile_state=payload.turnstile_status,
+                    details={"turnstile_error_code": turnstile_error_code},
+                )
+                raise WisemanError(
+                    ErrorCode.TURNSTILE_FAILED,
+                    "This verification token has already been submitted; please complete the challenge again",
+                    http_status=400,
+                )
+
+        log_auth_event(
+            "login",
+            mode=mode,
+            phase="submit_upstream",
+            outcome="started",
+            browser_launch_mode="none",
+            turnstile_state=payload.turnstile_status,
+            details={
+                "turnstile_present": bool(turnstile_raw),
+                "turnstile_error_code": turnstile_error_code,
+            },
+        )
         client = client_factory()
         try:
             result = await client.login(
@@ -122,9 +171,44 @@ def create_app(
                 payload.password,
                 payload.turnstile_token,
             )
-        except Exception:
+        except Exception as exc:
             await client.aclose()
+            details: dict[str, object] = {
+                "turnstile_error_code": turnstile_error_code,
+            }
+            if isinstance(exc, WisemanError):
+                details["upstream_error_code"] = exc.upstream_code
+                details["upstream_path"] = exc.upstream_path
+                details["http_status"] = exc.http_status
+                error_code = exc.code.value
+            else:
+                details["error_type"] = type(exc).__name__
+                error_code = ErrorCode.UPSTREAM_ERROR.value
+            log_auth_event(
+                "login",
+                mode=mode,
+                phase="submit_upstream",
+                outcome="error",
+                elapsed_ms=(time.monotonic() - started) * 1000,
+                error_code=error_code,
+                browser_launch_mode="none",
+                turnstile_state=payload.turnstile_status,
+                details=details,
+            )
             raise
+        log_auth_event(
+            "login",
+            mode=mode,
+            phase="submit_upstream",
+            outcome="ok",
+            elapsed_ms=(time.monotonic() - started) * 1000,
+            browser_launch_mode="none",
+            turnstile_state=payload.turnstile_status,
+            details={
+                "turnstile_present": bool(turnstile_raw),
+                "turnstile_error_code": turnstile_error_code,
+            },
+        )
         return register_login_result(client, result)
 
     @app.post(
@@ -132,18 +216,18 @@ def create_app(
         response_model=BrowserStartResponse,
         response_model_exclude_none=True,
     )
-    async def start_browser_login(payload: LoginRequest) -> BrowserStartResponse:
+    async def start_browser_login(payload: BrowserStartRequest) -> BrowserStartResponse:
         clean_user = payload.username.strip()
-        if not clean_user or not payload.password:
+        if not clean_user:
             raise WisemanError(
                 ErrorCode.VALIDATION_ERROR,
-                "Username and password are required",
+                "Username is required",
                 http_status=400,
             )
         if clean_user.lower().startswith("hkcnp"):
             return BrowserStartResponse(mode="legacy")
 
-        session = await vnc_manager.start_session(clean_user, payload.password)
+        session = await vnc_manager.start_session(clean_user)
         return BrowserStartResponse(
             mode="vnc",
             session_id=session.id,
@@ -165,7 +249,51 @@ def create_app(
         client = client_factory()
         try:
             tokens = await session.wait_for_tokens()
-            result = await client.login_with_tokens(session.username, tokens)
+            submit_started = time.monotonic()
+            try:
+                captured_cookies = getattr(session, "captured_cookies", None)
+                if captured_cookies:
+                    result = await client.login_with_tokens(
+                        session.username, tokens, cookies=captured_cookies
+                    )
+                else:
+                    result = await client.login_with_tokens(session.username, tokens)
+            except WisemanError as exc:
+                log_auth_event(
+                    "login",
+                    mode="vnc_native",
+                    phase="submit_upstream",
+                    outcome="error",
+                    elapsed_ms=(time.monotonic() - submit_started) * 1000,
+                    error_code=exc.code.value,
+                    browser_launch_mode="none",
+                    details={
+                        "upstream_error_code": exc.upstream_code,
+                        "upstream_path": exc.upstream_path,
+                        "http_status": exc.http_status,
+                    },
+                )
+                raise
+            except Exception as exc:
+                log_auth_event(
+                    "login",
+                    mode="vnc_native",
+                    phase="submit_upstream",
+                    outcome="error",
+                    elapsed_ms=(time.monotonic() - submit_started) * 1000,
+                    error_code=ErrorCode.UPSTREAM_ERROR.value,
+                    browser_launch_mode="none",
+                    details={"error_type": type(exc).__name__},
+                )
+                raise
+            log_auth_event(
+                "login",
+                mode="vnc_native",
+                phase="submit_upstream",
+                outcome="ok",
+                elapsed_ms=(time.monotonic() - submit_started) * 1000,
+                browser_launch_mode="none",
+            )
         except Exception:
             await client.aclose()
             await vnc_manager.remove(session_id)

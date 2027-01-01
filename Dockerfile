@@ -12,18 +12,25 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000 \
-    STATIC_DIR=/app/static
+    STATIC_DIR=/app/static \
+    TZ=Asia/Hong_Kong
 
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# tzdata lets TZ (default Asia/Hong_Kong) control container/browser time.
+# xdotool closes the Chromium window through X11 so the profile flushes before
+# capture. Chromium runs as unprivileged appuser without SYS_ADMIN/user
+# namespaces, so the backend launches it with --no-sandbox; see vnc_login.py.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         chromium \
         xvfb \
         x11vnc \
+        xdotool \
         fonts-liberation \
         ca-certificates \
+        tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 
