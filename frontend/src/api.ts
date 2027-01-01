@@ -93,20 +93,41 @@ async function requestJson<T>(
   return parsed as T;
 }
 
-export function loginWiseman(username: string, password: string): Promise<LoginResponse> {
+export interface DirectLoginOptions {
+  turnstileToken?: string;
+  turnstileStatus?: "success" | "error" | "expired" | "timeout";
+  turnstileErrorCode?: string;
+  signal?: AbortSignal;
+}
+
+export function loginWiseman(
+  username: string,
+  password: string,
+  options: DirectLoginOptions = {}
+): Promise<LoginResponse> {
+  // Tokens are supplied per request and never cached or reused client-side.
+  const turnstileToken = options.turnstileToken?.trim();
   return requestJson<LoginResponse>("/api/auth/login", {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    signal: options.signal,
+    body: JSON.stringify({
+      username,
+      password,
+      ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+      ...(options.turnstileStatus
+        ? { turnstile_status: options.turnstileStatus }
+        : {}),
+      ...(options.turnstileErrorCode
+        ? { turnstile_error_code: options.turnstileErrorCode }
+        : {}),
+    }),
   });
 }
 
-export function startBrowserLogin(
-  username: string,
-  password: string
-): Promise<BrowserStartResponse> {
+export function startBrowserLogin(username: string): Promise<BrowserStartResponse> {
   return requestJson<BrowserStartResponse>("/api/auth/browser/start", {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username }),
   });
 }
 

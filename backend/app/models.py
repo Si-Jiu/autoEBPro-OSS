@@ -11,6 +11,12 @@ class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=256)
     password: str = Field(..., min_length=1, max_length=256)
     turnstile_token: str | None = Field(default=None, max_length=4096)
+    turnstile_status: Literal["success", "error", "expired", "timeout"] | None = None
+    turnstile_error_code: str | None = Field(default=None, max_length=128)
+
+
+class BrowserStartRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=256)
 
 
 class UserInfo(BaseModel):

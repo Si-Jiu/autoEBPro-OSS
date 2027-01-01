@@ -113,31 +113,40 @@ async def test_login_activates_default_level_before_fetching_lessons() -> None:
 
 
 @pytest.mark.asyncio
-async def test_login_without_turnstile_token_uses_browser_login(monkeypatch) -> None:
-    import app.wiseman_client as wc_module
+async def test_login_without_turnstile_token_requires_vnc_flow() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected request: {request.url}")
 
-    browser_calls: list[tuple[str, str]] = []
+    async_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=httpx.Cookies(),
+        follow_redirects=True,
+    )
+    client = WisemanClient(http_client=async_http)
+    try:
+        with pytest.raises(WisemanError) as exc_info:
+            await client.login("stu", "pw")
+    finally:
+        await client.aclose()
 
-    async def fake_browser_login(username: str, password: str):
-        browser_calls.append((username, password))
-        return {
-            "accessToken": "browser-at",
-            "refreshToken": "browser-rt",
-            "user": {"id": "u1", "username": username, "name": "Student"},
-            "sessionTimeout": 10800,
-        }
+    assert exc_info.value.code == ErrorCode.VALIDATION_ERROR
+    assert exc_info.value.http_status == 400
 
-    monkeypatch.setattr(wc_module, "browser_portal_login", fake_browser_login)
+
+@pytest.mark.asyncio
+async def test_login_with_tokens_seeds_portal_cookies_for_portal_api() -> None:
+    seen_cookies: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.endswith("/api/user/auth/me"):
-            assert request.headers.get("authorization") == "Bearer browser-at"
+            seen_cookies.append(request.headers.get("cookie") or "")
             return httpx.Response(
                 200,
                 json={"id": "u1", "username": "stu", "name": "Student", "role": "student"},
             )
         if url.endswith("/api/user/programmes"):
+            assert "portal_sess=abc" in (request.headers.get("cookie") or "")
             return httpx.Response(
                 200,
                 json=[
@@ -170,14 +179,52 @@ async def test_login_without_turnstile_token_uses_browser_login(monkeypatch) -> 
     )
     client = WisemanClient(http_client=async_http)
     try:
-        res = await client.login("stu", "pw")
+        res = await client.login_with_tokens(
+            "stu",
+            {"accessToken": "at-1", "refreshToken": "rt-1"},
+            cookies=[
+                {
+                    "name": "portal_sess",
+                    "value": "abc",
+                    "domain": "portal.wiseman.com.hk",
+                    "path": "/",
+                }
+            ],
+        )
     finally:
         await client.aclose()
 
-    assert browser_calls == [("stu", "pw")]
     assert res.user.id == "u1"
-    assert client._access_token == "browser-at"
-    assert client._refresh_token == "browser-rt"
+    assert any("portal_sess=abc" in header for header in seen_cookies)
+
+
+@pytest.mark.asyncio
+async def test_login_with_tokens_reports_upstream_path_on_401() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/api/user/auth/me"):
+            return httpx.Response(401, json={"message": "Unauthorized"})
+        if url.endswith("/api/user/auth/refresh"):
+            return httpx.Response(401, json={"message": "Invalid refresh token"})
+        raise AssertionError(f"Unexpected request: {url}")
+
+    async_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        cookies=httpx.Cookies(),
+        follow_redirects=True,
+    )
+    client = WisemanClient(http_client=async_http)
+    try:
+        with pytest.raises(WisemanError) as exc_info:
+            await client.login_with_tokens(
+                "stu", {"accessToken": "at-1", "refreshToken": "rt-1"}
+            )
+    finally:
+        await client.aclose()
+
+    assert exc_info.value.code == ErrorCode.SESSION_EXPIRED
+    assert exc_info.value.http_status == 401
+    assert exc_info.value.upstream_path == "/api/user/auth/refresh"
 
 
 @pytest.mark.asyncio

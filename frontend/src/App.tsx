@@ -87,6 +87,9 @@ export function App() {
     wsPath: string;
     expiresIn: number;
   } | null>(null);
+  const [vncCompleting, setVncCompleting] = useState(false);
+  const loginInFlightRef = useRef(false);
+  const completeInFlightRef = useRef(false);
   const loginAbortRef = useRef<AbortController | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [view, setView] = useState<"score" | "hosting">("score");
@@ -336,39 +339,57 @@ export function App() {
   }, []);
 
   const handleLogin = async (username: string, password: string) => {
+    if (loginInFlightRef.current) return;
+    loginInFlightRef.current = true;
     setLoginLoading(true);
     setLoginError(null);
+    let keepLoadingForVnc = false;
     try {
-      const started = await startBrowserLogin(username, password);
+      const started = await startBrowserLogin(username);
       if (started.mode === "legacy") {
         const res = await loginWiseman(username, password);
         applyLoginResponse(res);
         return;
       }
 
+      keepLoadingForVnc = true;
       setVncSession({
         id: started.session_id,
         wsPath: started.ws_path,
         expiresIn: started.expires_in,
       });
-      const controller = new AbortController();
-      loginAbortRef.current = controller;
-      try {
-        const res = await completeBrowserLogin(
-          started.session_id,
-          controller.signal
-        );
-        applyLoginResponse(res);
-      } finally {
-        if (loginAbortRef.current === controller) {
-          loginAbortRef.current = null;
-        }
-        setVncSession(null);
-      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setLoginError(formatApiError(err));
     } finally {
+      loginInFlightRef.current = false;
+      if (!keepLoadingForVnc) setLoginLoading(false);
+    }
+  };
+
+  const handleCompleteVncLogin = async () => {
+    const current = vncSession;
+    if (!current || completeInFlightRef.current) return;
+    completeInFlightRef.current = true;
+    setVncCompleting(true);
+    setLoginError(null);
+    const controller = new AbortController();
+    loginAbortRef.current = controller;
+    try {
+      const res = await completeBrowserLogin(current.id, controller.signal);
+      applyLoginResponse(res);
+      setVncSession(null);
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        setLoginError(formatApiError(err));
+      }
+      setVncSession(null);
+    } finally {
+      if (loginAbortRef.current === controller) {
+        loginAbortRef.current = null;
+      }
+      completeInFlightRef.current = false;
+      setVncCompleting(false);
       setLoginLoading(false);
     }
   };
@@ -377,8 +398,11 @@ export function App() {
     const current = vncSession;
     if (!current) return;
     loginAbortRef.current?.abort();
+    loginAbortRef.current = null;
+    completeInFlightRef.current = false;
     void cancelBrowserLogin(current.id).catch(() => {});
     setVncSession(null);
+    setVncCompleting(false);
     setLoginLoading(false);
   };
 
@@ -577,6 +601,8 @@ export function App() {
           <VncLoginModal
             wsPath={vncSession.wsPath}
             expiresIn={vncSession.expiresIn}
+            completing={vncCompleting}
+            onComplete={() => void handleCompleteVncLogin()}
             onCancel={handleCancelVncLogin}
           />
         )}

@@ -10,13 +10,13 @@
 
 1. **VNC 远程浏览器登录 + 纯 HTTP 自动化**：
    - 使用 Python `FastAPI` + `httpx` 异步客户端处理课程获取与 SCORM 提交。
-   - **常规香港账号**：Portal 登录接口强制要求 Cloudflare Turnstile，而后端无法在自托管域名下渲染官方 `siteKey`。登录时后端为每次登录启动独立的 `Xvfb` 虚拟显示器 + `x11vnc` + 可见 Chromium 窗口，前端通过 noVNC 经 WebSocket 嵌入显示该远程浏览器画面；账号密码自动填入，用户在画面中勾选「Verify you are human」后后端捕获 `accessToken` / `refreshToken`，关闭虚拟浏览器，再通过 `GET /api/user/programmes`、`POST /api/user/auth/otp/launch` 完成 SSO 跳转建立 LMS `JSESSIONID`。后续请求为纯 HTTP，401 时自动刷新 token。
-   - 依赖系统命令 `Xvfb`、`x11vnc` 与 Chromium/Chrome；Docker 镜像已内置，本机运行时需自行安装（见下文）。
+   - **常规香港账号**：Portal 登录接口强制要求 Cloudflare Turnstile，而后端无法在自托管域名下渲染官方 `siteKey`。登录时后端为每次登录启动独立的 `Xvfb` 虚拟显示器 + `x11vnc` + **原生 Chromium 子进程**（独立临时 `--user-data-dir`，交互挑战期间零 Playwright/CDP 控制、无自动填表/自动提交），前端通过 noVNC 经 WebSocket 嵌入显示该远程浏览器画面。用户手动输入账号密码、完成 Turnstile 验证并登录后点击「我已完成登录」，后端优雅关闭浏览器（`SIGTERM`，超时才兜底 `SIGKILL`）刷新 profile，再以 Playwright 重新打开同一 profile 并通过持久化认证 Cookie 调用 `/api/user/auth/refresh` 换取 `accessToken` / `refreshToken`；随后通过 `GET /api/user/programmes`、`POST /api/user/auth/otp/launch` 完成 SSO 跳转建立 LMS `JSESSIONID`。后续请求为纯 HTTP，401 时自动刷新 token。
+   - 依赖系统命令 `Xvfb`、`x11vnc`、`xdotool` 与 Chromium/Chrome；Docker 镜像已内置，本机运行时需自行安装（见下文）。
    - **旧版 `hkcnp*` 账号**：自动路由至 `https://2021-lms1.wiseman.com.hk/lms/user/login.do`。
    - **SCORM 1.2 交互**：完整复现 `selectLesson.do` → `ping.do` → `init.fdo` → `commit.do`，直接设置 `cmi.core.score.raw` 与 `cmi.core.lesson_status`（`completed` / `incomplete`）并提交。
 2. **会话隔离与安全**：
-   - **不持久化存储用户明文账号密码**；登录请求结束后密码即丢弃。
-   - 每个用户会话拥有独立的内存 `httpx.AsyncClient` 与 `CookieJar`，支持空闲滑动过期自动清理与用户主动登出（同时注销上游 LMS 与 Portal 会话）。
+   - **不持久化存储用户明文账号密码**；VNC 登录不再由后端自动填写或提交表单，临时浏览器 profile 在登录完成/取消/超时后自动销毁。
+   - 每个用户会话拥有独立的内存 `httpx.AsyncClient` 与 `CookieJar`，支持空闲滑动过期自动清理与用户主动登出（同时注销上游 LMS 与 Portal 会话）；直接 token 登录路径拒绝重复提交/复用已用 Turnstile token。
 3. **可控批量提交与实时回传**：
    - 支持按主课程 / Extended Speaking / Extended Writing 分区、类别（Teacher's Pick / Student's Pick）、状态与分数阈值筛选并勾选单元。
    - 支持固定/随机目标分数、单元间随机延时防限流、失败自动指数退避重试。
@@ -73,9 +73,9 @@ docker run -d \
 | `SESSION_TTL_SECONDS` | `1800` | 服务端内存会话空闲超时时间（秒） |
 | `SESSION_CLEANUP_INTERVAL` | `60` | 过期会话后台清理周期（秒） |
 | `UPSTREAM_TIMEOUT` | `30.0` | 请求 Wiseman 上游接口的超时时间（秒） |
-| `LOGIN_BROWSER_TIMEOUT` | `300.0` | 等待用户在浏览器窗口完成 Turnstile 验证的超时时间（秒） |
-| `LOGIN_BROWSER_HEADLESS` | `0` | 设为 `1` 时以 headless 方式启动登录浏览器（仅调试用，通常无法通过交互式 Turnstile 验证） |
-| `CHROMIUM_PATH` | 自动探测 | 指定 Chromium/Chrome 可执行文件路径；未设置时依次探测常见系统路径，若均不存在则使用 Playwright 自带浏览器 |
+| `LOGIN_BROWSER_TIMEOUT` | `300.0` | 等待用户在 VNC 浏览器中手动完成登录的超时时间（秒） |
+| `CHROMIUM_PATH` | 自动探测 | 指定 Chromium/Chrome 可执行文件路径；未设置时依次探测常见系统路径或 `PATH` |
+| `TZ` | `Asia/Hong_Kong` | 容器/浏览器与诊断日志时区（镜像已安装 `tzdata`） |
 | `STATIC_DIR` | `/app/static`（容器内）或 `frontend/dist` | 前端静态资源目录 |
 | `HOSTING_DB_PATH` | 容器内 `/app/data/hosting.db`；本地 `./data/hosting.db` | 账号托管 SQLite 数据库路径；数据目录权限为 `0700`，数据库及 WAL 文件权限为 `0600` |
 | `HOSTING_ENCRYPTION_KEY` | 自动生成到数据目录下的 `hosting.key`（权限 `0600`） | 托管凭证加密用的 Fernet 密钥。未设置时首次启动在数据目录生成并复用 `hosting.key`；若已有密钥文件权限过宽（组/其他用户可访问）将拒绝启动；密钥丢弃或与数据库不匹配时需重新开启托管 |
@@ -95,9 +95,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r backend/requirements-dev.txt
 
-# 安装系统依赖（VNC 登录需要 Xvfb、x11vnc 与 Chromium/Chrome）
-# Arch:   sudo pacman -S xorg-server-xvfb x11vnc chromium
-# Debian: sudo apt install xvfb x11vnc chromium
+# 安装系统依赖（VNC 登录需要 Xvfb、x11vnc、xdotool 与 Chromium/Chrome）
+# Arch:   sudo pacman -S xorg-server-xvfb x11vnc xdotool chromium
+# Debian: sudo apt install xvfb x11vnc xdotool chromium
 
 # 如系统未安装 Chromium/Chrome，也可安装 Playwright 自带浏览器：
 # playwright install chromium
@@ -137,10 +137,10 @@ PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8000
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | 健康检查，返回 `{"status": "ok"}` |
 | `GET` | `/api/auth/turnstile` | 获取 Portal 登录所需的 Cloudflare Turnstile 配置（`siteKey`、`login.required` 等） |
-| `POST` | `/api/auth/login` | 提交 `{username, password}`（可选 `turnstile_token` 直连上游校验）。默认会在运行后端的机器上弹出 Chromium 窗口完成 Turnstile 验证，登录成功后返回 `session_token`、用户信息、课程、级别与当前单元列表 |
-| `POST` | `/api/auth/browser/start` | 提交 `{username, password}`。旧版 `hkcnp*` 账号返回 `{mode:"legacy"}`；常规账号启动 Xvfb + x11vnc + Chromium 远程浏览器，返回 `{mode:"vnc", session_id, ws_path, expires_in}` |
+| `POST` | `/api/auth/login` | 提交 `{username, password, turnstile_token}` 直连上游校验（常规账号必须提供一次性 `turnstile_token`；同一 token 不可重复提交）；`hkcnp*` 旧版账号使用账号密码直连。登录成功后返回 `session_token`、用户信息、课程、级别与当前单元列表 |
+| `POST` | `/api/auth/browser/start` | 提交 `{username}`。旧版 `hkcnp*` 账号返回 `{mode:"legacy"}`；常规账号启动 Xvfb + x11vnc + 原生 Chromium 远程浏览器（无 Playwright/CDP 自动化、无自动填表），返回 `{mode:"vnc", session_id, ws_path, expires_in}` |
 | `WS` | `/api/auth/browser/{session_id}/vnc` | noVNC 连接的后端 WebSocket 代理，转发到本地 x11vnc |
-| `POST` | `/api/auth/browser/{session_id}/complete` | 等待用户在 VNC 画面中完成 Turnstile 并捕获登录 token，继续获取课程并创建会话，返回登录响应 |
+| `POST` | `/api/auth/browser/{session_id}/complete` | 用户点击「我已完成登录」后调用：优雅关闭浏览器刷新 profile，重开同一 profile 用持久化认证 Cookie 刷新并捕获 token，继续获取课程并创建会话，返回登录响应 |
 | `POST` | `/api/auth/browser/{session_id}/cancel` | 取消登录并销毁虚拟浏览器与 VNC 会话 |
 | `POST` | `/api/auth/logout` | 退出登录并销毁服务端会话与上游 Cookie |
 | `GET` | `/api/session/status` | 检查当前会话存活状态、剩余有效期与正在运行的任务 ID |
