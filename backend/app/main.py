@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 import time
 from typing import Callable
@@ -15,9 +16,13 @@ from fastapi.staticfiles import StaticFiles
 from .config import settings
 from .diagnostics import log_auth_event
 from .errors import ErrorCode, WisemanError
+from .hosting_service import HostingService
+from .hosting_store import HostingStore
 from .models import (
     BrowserStartRequest,
     BrowserStartResponse,
+    HostingStatusResponse,
+    HostingUpdateRequest,
     LessonsResponse,
     LoginRequest,
     LoginResponse,
@@ -31,6 +36,8 @@ from .token_guard import TurnstileTokenGuard
 from .vnc_login import VncLoginManager
 from .wiseman_client import WisemanClient
 
+logger = logging.getLogger(__name__)
+
 
 def default_client_factory() -> WisemanClient:
     return WisemanClient(timeout=settings.upstream_timeout)
@@ -42,21 +49,39 @@ def create_app(
     client_factory: Callable[[], WisemanClient] = default_client_factory,
     static_dir: Path | None = None,
     vnc_login_manager: VncLoginManager | None = None,
+    hosting_service: HostingService | None = None,
     turnstile_guard: TurnstileTokenGuard | None = None,
 ) -> FastAPI:
     manager = session_manager or SessionManager()
     vnc_manager = vnc_login_manager or VncLoginManager()
     token_guard = turnstile_guard or TurnstileTokenGuard()
     resolved_static = static_dir if static_dir is not None else settings.static_dir
+    if hosting_service is None:
+        hosting_store = HostingStore(
+            settings.hosting_db_path,
+            encryption_key=settings.hosting_encryption_key,
+        )
+        hosting_service = HostingService(
+            store=hosting_store,
+            client_factory=client_factory,
+            schedule=settings.hosting_schedule,
+            timezone=settings.hosting_timezone,
+            scheduler_interval=settings.hosting_scheduler_interval,
+            max_concurrency=settings.hosting_max_concurrency,
+            is_interactive_busy=manager.has_active_task_for,
+            is_interactive_logged_in=manager.has_active_session_for,
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        manager.start_cleanup_loop()
-        vnc_manager.start_sweeper()
         try:
+            manager.start_cleanup_loop()
+            vnc_manager.start_sweeper()
+            await hosting_service.start()
             yield
         finally:
             await vnc_manager.close_all()
+            await hosting_service.shutdown()
             await manager.shutdown()
 
     app = FastAPI(
@@ -66,6 +91,7 @@ def create_app(
     )
     app.state.session_manager = manager
     app.state.vnc_login_manager = vnc_manager
+    app.state.hosting_service = hosting_service
 
     app.add_middleware(
         CORSMiddleware,
@@ -91,7 +117,9 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    def register_login_result(client: WisemanClient, result) -> LoginResponse:
+    async def register_login_result(
+        client: WisemanClient, result
+    ) -> LoginResponse:
         ctx = manager.create_session(
             client=client,
             user=result.user,
@@ -100,6 +128,12 @@ def create_app(
             levels=result.levels,
             active_level_id=result.active_level_id,
         )
+        try:
+            await hosting_service.on_login(ctx)
+        except Exception:
+            logger.exception(
+                "Hosting login sync failed for account %s", ctx.user.username
+            )
         return LoginResponse(
             session_token=ctx.token,
             expires_in=ctx.remaining_seconds(),
@@ -209,7 +243,7 @@ def create_app(
                 "turnstile_error_code": turnstile_error_code,
             },
         )
-        return register_login_result(client, result)
+        return await register_login_result(client, result)
 
     @app.post(
         "/api/auth/browser/start",
@@ -299,7 +333,7 @@ def create_app(
             await vnc_manager.remove(session_id)
             raise
         await vnc_manager.remove(session_id)
-        return register_login_result(client, result)
+        return await register_login_result(client, result)
 
     @app.post("/api/auth/browser/{session_id}/cancel")
     async def cancel_browser_login(session_id: str) -> dict[str, bool]:
@@ -315,7 +349,41 @@ def create_app(
         x_session_token: str | None = Header(default=None, alias="X-Session-Token"),
     ) -> dict[str, bool]:
         if x_session_token:
-            await manager.destroy_session(x_session_token, call_upstream_logout=True)
+            ctx = manager.peek_session(x_session_token)
+            call_upstream_logout = not (
+                ctx is not None and hosting_service.has_account(ctx.user.username)
+            )
+            await manager.destroy_session(
+                x_session_token, call_upstream_logout=call_upstream_logout
+            )
+        return {"ok": True}
+
+    @app.get("/api/hosting", response_model=HostingStatusResponse)
+    async def get_hosting(
+        ctx: SessionContext = Depends(require_session),
+    ) -> HostingStatusResponse:
+        return HostingStatusResponse(hosting=hosting_service.get_hosting(ctx))
+
+    @app.put("/api/hosting", response_model=HostingStatusResponse)
+    async def update_hosting(
+        payload: HostingUpdateRequest,
+        ctx: SessionContext = Depends(require_session),
+    ) -> HostingStatusResponse:
+        hosting = await hosting_service.update_hosting(ctx, payload)
+        return HostingStatusResponse(hosting=hosting)
+
+    @app.post("/api/hosting/run-now", response_model=HostingStatusResponse)
+    async def run_hosting_now(
+        ctx: SessionContext = Depends(require_session),
+    ) -> HostingStatusResponse:
+        hosting = await hosting_service.run_now(ctx)
+        return HostingStatusResponse(hosting=hosting)
+
+    @app.delete("/api/hosting")
+    async def delete_hosting(
+        ctx: SessionContext = Depends(require_session),
+    ) -> dict[str, bool]:
+        await hosting_service.delete_hosting(ctx)
         return {"ok": True}
 
     @app.get("/api/session/status", response_model=SessionStatusResponse)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.cookiejar import Cookie
 import json
-from typing import Any, Iterable, Mapping
-from urllib.parse import quote, urlencode, urlparse
+import re
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import quote, urlencode, urlparse, urlsplit
 
 import httpx
 
@@ -32,6 +34,143 @@ DEFAULT_HEADERS = {
     ),
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+_WISEMAN_DOMAIN = "wiseman.com.hk"
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def _has_unsafe_chars(value: str, extra: str = "") -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in extra
+        for ch in value
+    )
+
+
+def _is_wiseman_host(host: str) -> bool:
+    host = host.lower()
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    return host == _WISEMAN_DOMAIN or host.endswith(f".{_WISEMAN_DOMAIN}")
+
+
+def _validate_wiseman_url(
+    value: Any, field_name: str, *, allow_path_and_query: bool
+) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {field_name}")
+    if _has_unsafe_chars(value):
+        raise ValueError(f"Invalid {field_name}")
+    if not allow_path_and_query and ("?" in value or "#" in value):
+        raise ValueError(f"{field_name} must not contain a query or fragment")
+    if allow_path_and_query and "#" in value:
+        raise ValueError(f"{field_name} must not contain a fragment")
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"{field_name} must use https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_name} must not contain user credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_name}") from exc
+    if port not in (None, 443):
+        raise ValueError(f"{field_name} must use the default https port")
+    if parsed.fragment:
+        raise ValueError(f"{field_name} must not contain a fragment")
+    hostname = parsed.hostname
+    if not hostname or not _is_wiseman_host(hostname):
+        raise ValueError(f"{field_name} must be a Wiseman host")
+    if not allow_path_and_query:
+        if parsed.query or parsed.path not in ("", "/"):
+            raise ValueError(
+                f"{field_name} must not contain a path, query, or fragment"
+            )
+        return f"https://{parsed.netloc}"
+    return value
+
+
+def _validate_wiseman_base_url(value: Any, field_name: str) -> str:
+    return _validate_wiseman_url(value, field_name, allow_path_and_query=False)
+
+
+def _validate_programme_state(programme: Any, *, is_legacy: bool) -> None:
+    if programme is None:
+        return
+    if not isinstance(programme, dict):
+        raise ValueError("Invalid programme in session state")
+    source = programme.get("source")
+    if source is not None:
+        if not isinstance(source, str):
+            raise ValueError("Invalid programme source")
+        if not is_legacy and source == "legacy":
+            raise ValueError(
+                "Legacy programme is not allowed in a portal session state"
+            )
+    launch_url = programme.get("launch_url")
+    if launch_url is not None:
+        _validate_wiseman_url(
+            launch_url, "programme.launch_url", allow_path_and_query=True
+        )
+
+
+def _validate_cookie_domain(value: Any, lms_host: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError("Cookie domain is required")
+    if _has_unsafe_chars(value, ";,@/\\"):
+        raise ValueError("Invalid cookie domain")
+    normalized = value.lower()
+    host = normalized[1:] if normalized.startswith(".") else normalized
+    if not _is_wiseman_host(host):
+        raise ValueError("Cookie domain must be a Wiseman host")
+    lms_host_lower = lms_host.lower()
+    if lms_host_lower != host and not lms_host_lower.endswith(f".{host}"):
+        raise ValueError("Cookie domain does not match LMS host")
+    return normalized
+
+
+def _build_legacy_cookie(entry: Any, lms_host: str) -> Cookie:
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid cookie entry")
+    name = entry.get("name")
+    value = entry.get("value")
+    if not isinstance(name, str) or not name or not _COOKIE_NAME_RE.fullmatch(name):
+        raise ValueError("Invalid cookie name")
+    if not isinstance(value, str) or _has_unsafe_chars(value, ";,"):
+        raise ValueError("Invalid cookie value")
+    domain = _validate_cookie_domain(entry.get("domain"), lms_host)
+    path_value = entry.get("path")
+    if path_value is None or path_value == "":
+        path = "/"
+    elif (
+        isinstance(path_value, str)
+        and path_value.startswith("/")
+        and not _has_unsafe_chars(path_value, ";,")
+    ):
+        path = path_value
+    else:
+        raise ValueError("Invalid cookie path")
+    secure_value = entry.get("secure", False)
+    if not isinstance(secure_value, bool):
+        raise ValueError("Invalid cookie secure flag")
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=bool(domain),
+        domain_initial_dot=domain.startswith("."),
+        path=path,
+        path_specified=bool(path),
+        secure=secure_value,
+        expires=None,
+        discard=True,
+        comment=None,
+        comment_url=None,
+        rest={},
+        rfc2109=False,
+    )
 
 
 @dataclass
@@ -73,6 +212,7 @@ class WisemanClient:
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._session_timeout: int | None = None
+        self._token_listener: Callable[[], None] | None = None
 
     @property
     def portal_api(self) -> str:
@@ -80,6 +220,93 @@ class WisemanClient:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    def set_token_listener(self, listener: Callable[[], None] | None) -> None:
+        self._token_listener = listener
+
+    def export_session_state(
+        self, *, user_id: str, programme: ProgrammeInfo | None
+    ) -> dict[str, Any]:
+        state: dict[str, Any] = {
+            "version": 1,
+            "is_legacy": self.is_legacy,
+            "portal_base": self.portal_base,
+            "lms_base_url": self.lms_base_url,
+            "user_id": user_id,
+            "programme": programme.model_dump() if programme is not None else None,
+        }
+        if self.is_legacy:
+            state["cookies"] = [
+                {
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain,
+                    "path": cookie.path,
+                    "secure": bool(cookie.secure),
+                }
+                for cookie in self._http.cookies.jar
+            ]
+            return state
+        if not self._refresh_token:
+            raise WisemanError(
+                ErrorCode.SESSION_EXPIRED,
+                "Wiseman session expired; please log in again",
+                http_status=401,
+                retryable=False,
+            )
+        state["refresh_token"] = self._refresh_token
+        return state
+
+    def restore_session_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict) or state.get("version") != 1:
+            raise ValueError("Unsupported or invalid session state")
+
+        portal_base = _validate_wiseman_base_url(
+            state.get("portal_base"), "portal_base"
+        )
+        lms_base_url = _validate_wiseman_base_url(
+            state.get("lms_base_url"), "lms_base_url"
+        )
+        is_legacy = state.get("is_legacy", False)
+        if not isinstance(is_legacy, bool):
+            raise ValueError("Invalid is_legacy flag")
+        _validate_programme_state(state.get("programme"), is_legacy=is_legacy)
+
+        prepared_cookies: list[Cookie] = []
+        refresh_token: str | None = None
+        if is_legacy:
+            raw_cookies = state.get("cookies")
+            if not isinstance(raw_cookies, list):
+                raise ValueError("Legacy session state missing cookies list")
+            lms_host = urlsplit(lms_base_url).hostname or ""
+            prepared_cookies = [
+                _build_legacy_cookie(entry, lms_host) for entry in raw_cookies
+            ]
+        else:
+            raw_refresh_token = state.get("refresh_token")
+            if raw_refresh_token is not None and not isinstance(
+                raw_refresh_token, str
+            ):
+                raise ValueError("Invalid refresh token")
+            refresh_token = raw_refresh_token or None
+
+        self.portal_base = portal_base
+        self.lms_base_url = lms_base_url
+        self.is_legacy = is_legacy
+        self._access_token = None
+        self._level_activated = False
+        self.active_level_id = None
+        self._http.cookies.jar.clear()
+
+        if is_legacy:
+            self._refresh_token = None
+            for cookie in prepared_cookies:
+                self._http.cookies.jar.set_cookie(cookie)
+        else:
+            self._refresh_token = refresh_token
+
+    async def refresh_access_token(self) -> None:
+        await self._refresh_access_token()
 
     async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         try:
@@ -196,6 +423,8 @@ class WisemanClient:
         session_timeout = data.get("sessionTimeout")
         if isinstance(session_timeout, int) and session_timeout > 0:
             self._session_timeout = session_timeout
+        if self._token_listener is not None:
+            self._token_listener()
 
     @staticmethod
     def _response_path(resp: httpx.Response) -> str | None:

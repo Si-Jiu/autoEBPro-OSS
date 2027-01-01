@@ -8,6 +8,7 @@ import {
   createScoringTask,
   fetchLessons,
   formatApiError,
+  getHosting,
   getSessionStatus,
   getTaskSummary,
   loginWiseman,
@@ -17,12 +18,14 @@ import {
 } from "./api";
 import { ExecutionConsole } from "./components/ExecutionConsole";
 import { HeaderBar } from "./components/HeaderBar";
+import { HostingPanel } from "./components/HostingPanel";
 import { LessonFilters, type LessonFilterState } from "./components/LessonFilters";
 import { LessonTable } from "./components/LessonTable";
 import { LoginCard } from "./components/LoginCard";
 import { ScoreConfigPanel } from "./components/ScoreConfigPanel";
 import { VncLoginModal } from "./components/VncLoginModal";
 import type {
+  HostingAccount,
   LessonItem,
   LevelInfo,
   LoginResponse,
@@ -89,6 +92,8 @@ export function App() {
   const completeInFlightRef = useRef(false);
   const loginAbortRef = useRef<AbortController | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [view, setView] = useState<"score" | "hosting">("score");
+  const [hosting, setHosting] = useState<HostingAccount | null>(null);
 
   const [user, setUser] = useState<UserInfo | null>(null);
   const [programmes, setProgrammes] = useState<ProgrammeInfo[]>([]);
@@ -121,6 +126,8 @@ export function App() {
     setTask(null);
     setEvents([]);
     setBannerError(null);
+    setHosting(null);
+    setView("score");
     if (message) setLoginError(message);
   }, []);
 
@@ -285,6 +292,30 @@ export function App() {
     };
   }, [sessionToken, user, attachTaskStream, clearSessionState]);
 
+  // Keep hosting status in sync so needs_reauth is visible on the main view.
+  useEffect(() => {
+    if (!sessionToken || !user) {
+      setHosting(null);
+      return;
+    }
+    let active = true;
+    getHosting(sessionToken)
+      .then((res) => {
+        if (!active) return;
+        setHosting(res.hosting);
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.code === "SESSION_EXPIRED") {
+          clearSessionState(formatApiError(err));
+        }
+        // Non-session errors are non-fatal; keep the last known status.
+      });
+    return () => {
+      active = false;
+    };
+  }, [sessionToken, user, view, clearSessionState]);
+
   useEffect(() => {
     return () => {
       sseAbortRef.current?.abort();
@@ -386,6 +417,15 @@ export function App() {
     clearSessionState();
   };
 
+  const handleRelogin = useCallback(async () => {
+    // Invalidate the old local server session before clearing local state.
+    // The backend skips upstream logout for hosted accounts.
+    if (sessionToken) {
+      await logoutWiseman(sessionToken).catch(() => {});
+    }
+    clearSessionState("请重新登录以恢复托管");
+  }, [sessionToken, clearSessionState]);
+
   const reloadLessons = async (opts: { levelId?: string; programmeId?: string } = {}) => {
     if (!sessionToken) return;
     setLoadingLessons(true);
@@ -466,6 +506,9 @@ export function App() {
   }, [task]);
 
   const taskRunning = task?.status === "queued" || task?.status === "running";
+  const hostingNeedsReauth = Boolean(
+    hosting && (hosting.reauth_required || hosting.status === "needs_reauth")
+  );
 
   const handleToggleOne = (id: string) => {
     setSelectedIds((prev) => {
@@ -577,15 +620,32 @@ export function App() {
         activeLevelId={activeLevelId}
         loadingLessons={loadingLessons}
         taskRunning={taskRunning}
+        view={view}
         dark={dark}
+        hostingNeedsReauth={hostingNeedsReauth}
+        onViewChange={setView}
         onToggleTheme={() => setDark((d) => !d)}
         onProgrammeChange={(pid) => void reloadLessons({ programmeId: pid })}
         onLevelChange={(lid) => void reloadLessons({ levelId: lid })}
         onRefresh={() => void reloadLessons({ levelId: activeLevelId || undefined })}
         onLogout={() => void handleLogout()}
+        onRelogin={() => void handleRelogin()}
       />
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-4">
+        {hostingNeedsReauth && view === "score" && (
+          <div role="alert" className="md3-alert-error flex-wrap">
+            <mdui-icon-error-outline style={{ fontSize: "1.125rem", flexShrink: 0 }} />
+            <span className="flex-1 min-w-[12rem]">
+              账号托管登录凭证已失效，自动托管已暂停，请重新登录以恢复托管。
+            </span>
+            <mdui-button variant="filled" onClick={() => void handleRelogin()}>
+              <mdui-icon-login slot="icon" />
+              重新登录并恢复托管
+            </mdui-button>
+          </div>
+        )}
+
         {bannerError && (
           <div role="alert" className="md3-alert-error">
             <mdui-icon-error-outline style={{ fontSize: "1.125rem", flexShrink: 0 }} />
@@ -593,42 +653,50 @@ export function App() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-8 space-y-4">
-            <LessonFilters
-              filters={filters}
-              sectionCounts={sectionCounts}
-              filteredSelectableCount={filteredSelectableIds.length}
-              selectedCount={selectedIds.size}
-              disabled={taskRunning}
-              onChange={setFilters}
-              onSelectAllFiltered={handleSelectAllFiltered}
-              onSelectAllIncomplete={handleSelectAllIncomplete}
-              onClearSelection={() => setSelectedIds(new Set())}
-            />
+        {view === "hosting" ? (
+          <HostingPanel
+            sessionToken={sessionToken}
+            onSessionExpired={(message) => clearSessionState(message)}
+            onRelogin={() => void handleRelogin()}
+          />
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-8 space-y-4">
+              <LessonFilters
+                filters={filters}
+                sectionCounts={sectionCounts}
+                filteredSelectableCount={filteredSelectableIds.length}
+                selectedCount={selectedIds.size}
+                disabled={taskRunning}
+                onChange={setFilters}
+                onSelectAllFiltered={handleSelectAllFiltered}
+                onSelectAllIncomplete={handleSelectAllIncomplete}
+                onClearSelection={() => setSelectedIds(new Set())}
+              />
 
-            <LessonTable
-              lessons={filteredLessons}
-              selectedIds={selectedIds}
-              taskItemsById={taskItemsById}
-              disabled={taskRunning}
-              onToggleOne={handleToggleOne}
-            />
+              <LessonTable
+                lessons={filteredLessons}
+                selectedIds={selectedIds}
+                taskItemsById={taskItemsById}
+                disabled={taskRunning}
+                onToggleOne={handleToggleOne}
+              />
+            </div>
+
+            <div className="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+              <ScoreConfigPanel
+                config={config}
+                selectedCount={selectedIds.size}
+                running={taskRunning}
+                onChange={setConfig}
+                onStart={() => void handleStartTask()}
+                onCancel={() => void handleCancelTask()}
+              />
+
+              <ExecutionConsole task={task} events={events} />
+            </div>
           </div>
-
-          <div className="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
-            <ScoreConfigPanel
-              config={config}
-              selectedCount={selectedIds.size}
-              running={taskRunning}
-              onChange={setConfig}
-              onStart={() => void handleStartTask()}
-              onCancel={() => void handleCancelTask()}
-            />
-
-            <ExecutionConsole task={task} events={events} />
-          </div>
-        </div>
+        )}
       </main>
     </div>
   );

@@ -138,6 +138,53 @@ class SessionManager:
         ctx.touch(self._ttl)
         return ctx
 
+    def get_session_optional(self, token: str | None) -> SessionContext | None:
+        if not token:
+            return None
+        ctx = self._sessions.get(token)
+        if ctx is None:
+            return None
+        if ctx.expires_at <= time.monotonic():
+            return None
+        return ctx
+
+    def peek_session(self, token: str | None) -> SessionContext | None:
+        """Return the stored session context regardless of expiry.
+
+        Unlike ``get_session`` this does not validate expiry or touch the
+        sliding TTL, so logout can still inspect ownership of an
+        expired-but-not-yet-purged token.
+        """
+        if not token:
+            return None
+        return self._sessions.get(token)
+
+    def has_active_session_for(self, username: str) -> bool:
+        key = username.strip().lower()
+        if not key:
+            return False
+        now = time.monotonic()
+        for ctx in list(self._sessions.values()):
+            if ctx.expires_at <= now:
+                continue
+            if ctx.user.username.strip().lower() == key:
+                return True
+        return False
+
+    def has_active_task_for(self, username: str) -> bool:
+        key = username.strip().lower()
+        if not key:
+            return False
+        for ctx in list(self._sessions.values()):
+            if ctx.user.username.strip().lower() != key:
+                continue
+            if ctx.active_task_id is None:
+                continue
+            task = ctx.tasks.get(ctx.active_task_id)
+            if task is not None and task.status in ("queued", "running"):
+                return True
+        return False
+
     async def destroy_session(
         self, token: str, *, call_upstream_logout: bool = True
     ) -> bool:

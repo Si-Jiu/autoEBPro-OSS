@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -160,3 +160,56 @@ class TaskSummaryResponse(BaseModel):
     skipped: int
     items: list[TaskItemState]
     events: list[TaskEvent]
+
+
+class HostingUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    score_min: int = Field(..., ge=0, le=100)
+    score_max: int = Field(..., ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _validate_score_range(self) -> "HostingUpdateRequest":
+        if self.score_min > self.score_max:
+            raise ValueError("score_min must be less than or equal to score_max")
+        return self
+
+
+class HostingRunCounts(BaseModel):
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+
+class HostingRunView(BaseModel):
+    id: str
+    started_at: str
+    finished_at: str | None = None
+    status: str
+    total: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    skipped: int = 0
+    message: str = ""
+
+
+class HostingAccountView(BaseModel):
+    enabled: bool
+    status: Literal["paused", "needs_reauth", "running", "idle"]
+    reauth_required: bool
+    score_min: int
+    score_max: int
+    schedule: str
+    timezone: str
+    next_run_at: str | None = None
+    last_run_at: str | None = None
+    last_run_status: str = ""
+    last_run_message: str = ""
+    last_run_counts: HostingRunCounts | None = None
+    runs: list[HostingRunView] = Field(default_factory=list)
+
+
+class HostingStatusResponse(BaseModel):
+    hosting: HostingAccountView | None = None

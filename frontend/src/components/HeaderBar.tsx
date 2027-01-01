@@ -1,5 +1,5 @@
 import type { LevelInfo, ProgrammeInfo, UserInfo } from "../types";
-import { MduiSelect } from "./MduiControls";
+import { MduiSegmentedGroup, MduiSelect } from "./MduiControls";
 
 interface HeaderBarProps {
   user: UserInfo;
@@ -9,12 +9,16 @@ interface HeaderBarProps {
   activeLevelId: string | null;
   loadingLessons: boolean;
   taskRunning: boolean;
+  view: "score" | "hosting";
   dark: boolean;
+  hostingNeedsReauth: boolean;
+  onViewChange: (view: "score" | "hosting") => void;
   onToggleTheme: () => void;
   onProgrammeChange: (programmeId: string) => void;
   onLevelChange: (levelId: string) => void;
   onRefresh: () => void;
   onLogout: () => void;
+  onRelogin: () => void;
 }
 
 export function HeaderBar({
@@ -25,12 +29,16 @@ export function HeaderBar({
   activeLevelId,
   loadingLessons,
   taskRunning,
+  view,
   dark,
+  hostingNeedsReauth,
+  onViewChange,
   onToggleTheme,
   onProgrammeChange,
   onLevelChange,
   onRefresh,
   onLogout,
+  onRelogin,
 }: HeaderBarProps) {
   return (
     <header className="md3-app-bar">
@@ -65,6 +73,29 @@ export function HeaderBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {hostingNeedsReauth && (
+            <div role="alert" className="flex flex-wrap items-center gap-2">
+              <span className="md3-pill md3-pill-error">
+                <mdui-icon-error-outline style={{ fontSize: "0.875rem" }} />
+                托管登录已失效
+              </span>
+              <mdui-button variant="filled" onClick={onRelogin}>
+                <mdui-icon-login slot="icon" />
+                重新登录并恢复托管
+              </mdui-button>
+            </div>
+          )}
+
+          <MduiSegmentedGroup
+            value={view}
+            onChangeValue={(next) =>
+              onViewChange(next === "hosting" ? "hosting" : "score")
+            }
+          >
+            <mdui-segmented-button value="score">手动刷分</mdui-segmented-button>
+            <mdui-segmented-button value="hosting">账号托管</mdui-segmented-button>
+          </MduiSegmentedGroup>
+
           {programmes.length > 1 && (
             <MduiSelect
               ariaLabel="选择课程"
